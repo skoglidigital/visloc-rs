@@ -100,6 +100,21 @@ pub enum InsvError {
     Invalid { path: PathBuf, message: String },
 }
 
+/// Whether the file ends in an Insta360 trailer (its magic), whatever its
+/// extension: the camera writes the same trailer to an `.insv` and to an
+/// `.mp4` (an X5 clip started over the OSC API is an `.mp4`). Reads only the
+/// file's last 32 bytes; `false` for files shorter than the footer.
+pub fn has_insta360_trailer(path: &Path) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.len() < FOOTER_LEN as u64 {
+        return Ok(false);
+    }
+    let mut magic = [0u8; 32];
+    file.seek(SeekFrom::End(-32))?;
+    file.read_exact(&mut magic)?;
+    Ok(&magic == INSV_MAGIC)
+}
+
 /// Reads the IMU and the video frame times from an `.insv` file's trailer.
 pub fn read_insv_telemetry(path: &Path) -> Result<InsvTelemetry, InsvError> {
     parse_trailer(&read_trailer(path)?, path)
@@ -452,6 +467,49 @@ mod tests {
         assert_eq!(lenses[0].circle_radius, 1629.28);
         assert_eq!((lenses[1].cx, lenses[1].circle_radius), (4877.63, 1628.33));
         assert_eq!(lenses[1].image_size, [6528.0, 3264.0]);
+    }
+
+    #[test]
+    fn finds_the_trailer_whatever_the_extension() {
+        let dir = std::env::temp_dir();
+        let mp4 = dir.join(format!("insv_trailer_{}.mp4", std::process::id()));
+        let mut file = vec![0u8; 100];
+        file.extend_from_slice(&trailer(&[(RECORD_METADATA, b"x".to_vec())]));
+        std::fs::write(&mp4, &file).unwrap();
+        assert!(has_insta360_trailer(&mp4).unwrap());
+        let plain = dir.join(format!("insv_plain_{}.mp4", std::process::id()));
+        std::fs::write(&plain, vec![1u8; 500]).unwrap();
+        assert!(!has_insta360_trailer(&plain).unwrap());
+        let short = dir.join(format!("insv_short_{}.csv", std::process::id()));
+        std::fs::write(&short, b"0,0,0,0,0,0,9.8\n").unwrap();
+        assert!(!has_insta360_trailer(&short).unwrap());
+        for p in [mp4, plain, short] {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn reads_the_imu_of_an_mp4_with_a_trailer() {
+        // An X5 clip started over the OSC API: an `.mp4` with the trailer.
+        let mut imu = Vec::new();
+        for k in 0..2u64 {
+            imu.extend_from_slice(&(1_000_000 + 1000 * k).to_le_bytes());
+            for v in [0i16, -1024, 0, 0, 0, 0] {
+                imu.extend_from_slice(&offset_binary(v));
+            }
+        }
+        let mut exposure = Vec::new();
+        exposure.extend_from_slice(&1_000_000u64.to_le_bytes());
+        exposure.extend_from_slice(&0.0005f64.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("insv_osc_{}.mp4", std::process::id()));
+        let mut file = vec![0u8; 100];
+        file.extend_from_slice(&trailer(&[(RECORD_IMU, imu), (RECORD_EXPOSURE, exposure)]));
+        std::fs::write(&path, &file).unwrap();
+        let (csv, source) = crate::imu_csv::read_imu_file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(source.contains("trailer"), "{source}");
+        assert_eq!(csv.time.len(), 2);
+        assert!((csv.accel[0].y + STANDARD_GRAVITY).abs() < 1e-12);
     }
 
     #[test]

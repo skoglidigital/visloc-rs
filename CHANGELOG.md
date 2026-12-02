@@ -6,6 +6,12 @@ All notable changes to `visloc-rs` will be documented here.
 
 ### Added
 
+- The IMU readers (`--imu`, `--insv`'s metric scale) recognise an
+  Insta360 video by its trailer instead of the `.insv` extension, so an
+  `.mp4` the camera wrote (an X5 clip started over the OSC API, which holds
+  the same trailer) reads like an `.insv` instead of failing as a CSV.
+  `visloc_io::insv::has_insta360_trailer` reads only the file's last bytes.
+
 - `basalt_euroc_online_slam_demo --mapper-threads N` runs the mapper's
   parallel work in its own below-normal-priority pool. With
   `configs/basalt/variants/field/field_edge_config.json` (70 px feature

@@ -641,14 +641,10 @@ fn frame_number(path: &Path) -> Option<i64> {
     digits.chars().rev().collect::<String>().parse().ok()
 }
 
-/// The median spacing of an `.insv`'s video frames (its trailer), seconds;
-/// `None` for other files.
+/// The median spacing of an Insta360 video's frames (its trailer, whatever
+/// the file's extension), seconds; `None` for other files.
 fn insv_frame_period(path: &Path) -> Option<f64> {
-    let insv = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("insv"));
-    if !insv {
+    if !visloc_io::imu_csv::is_insta360_video(path).ok()? {
         return None;
     }
     let times = visloc_io::insv::read_insv_telemetry(path).ok()?.frame_times;
