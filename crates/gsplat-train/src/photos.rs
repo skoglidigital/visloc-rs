@@ -116,6 +116,13 @@ pub struct PhotoSfmConfig {
     /// `k` slots. Connects revisits that are far apart in file order, e.g.
     /// several passes through the same streets.
     pub retrieval_k: usize,
+    /// With `insv`, also pair the window's faces across the two lenses (a
+    /// front-lens face with a back-lens face of a nearby frame). Off: the
+    /// window pairs faces of the same lens only, half the pairs. On an X5
+    /// walk (A-5k7, 750 frames, window 5) the cross-lens pairs were half
+    /// the candidates and 2% of the verified pairs, with a median of 30
+    /// matches. Retrieval pairs are kept either way.
+    pub window_cross_lens: bool,
     /// Extra SIFT `key=value` settings (see `euroc::apply_sift_override`),
     /// e.g. `affine=1` / `domain_size_pooling=1` for wide-baseline captures.
     pub sift_overrides: Vec<String>,
@@ -310,6 +317,7 @@ impl Default for PhotoSfmConfig {
             refine_intrinsics_max_images: usize::MAX,
             focal_prior_sigma: None,
             retrieval_k: 0,
+            window_cross_lens: false,
             sift_overrides: Vec::new(),
             match_u8: true,
             mask_black: None,
@@ -359,6 +367,12 @@ pub struct PhotoSfmReport {
 type MatchedChunk<'a> = (&'a [(usize, usize)], Vec<Vec<DescriptorMatch>>);
 
 const IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "JPG"];
+
+/// Whether dual-fisheye rig images `i` and `j` (ten per frame: the front
+/// lens's five faces, then the back lens's) come from the same lens.
+fn insv_same_lens(i: usize, j: usize) -> bool {
+    (i % 10 < 5) == (j % 10 < 5)
+}
 
 /// Image pairs `(i, j)`, `i < j`, joining every image to its `k` most similar
 /// images more than `skip_within` positions away, by the cosine similarity
@@ -2855,13 +2869,29 @@ pub fn build_photo_dataset(
             .flat_map(|i| (next_source(i)..n).map(move |j| (i, j)))
             .collect()
     } else {
-        // The window counts source images (panoramas, frames).
+        // The window counts source images (panoramas, frames). A
+        // dual-fisheye frame's faces pair with the same lens's only, unless
+        // `window_cross_lens`.
+        let same_lens_only = per_source == 10 && !cfg.window_cross_lens;
+        let mut cross_lens = 0usize;
         let mut pairs: std::collections::BTreeSet<(usize, usize)> = (0..n)
             .flat_map(|i| {
                 let end = source_start[(source(i) + 1 + cfg.window).min(num_sources)];
                 (next_source(i)..end).map(move |j| (i, j))
             })
+            .filter(|&(i, j)| {
+                let keep = !same_lens_only || insv_same_lens(i, j);
+                cross_lens += usize::from(!keep);
+                keep
+            })
             .collect();
+        if same_lens_only {
+            log(&format!(
+                "window: {} pairs of faces of the same lens; {cross_lens} across the lenses \
+                 left out (window_cross_lens)",
+                pairs.len()
+            ));
+        }
         if cfg.retrieval_k > 0 {
             let t = std::time::Instant::now();
             let extra = retrieval_pairs(
@@ -3653,10 +3683,21 @@ fn unit_scale_descriptors(bytes: &[u8]) -> Vec<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::exif_focal_35mm;
+    use super::insv_same_lens;
     use super::read_frame_times;
     use super::resize_triangle;
     use super::unit_scale_descriptors;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn same_lens_of_a_dual_fisheye_frame() {
+        // Frame 3's front faces are 30..35, its back faces 35..40.
+        assert!(insv_same_lens(30, 34));
+        assert!(insv_same_lens(30, 44)); // frame 4's front-lens down face
+        assert!(insv_same_lens(35, 49));
+        assert!(!insv_same_lens(34, 35));
+        assert!(!insv_same_lens(30, 45));
+    }
 
     #[test]
     fn reads_frame_times_from_a_csv() {

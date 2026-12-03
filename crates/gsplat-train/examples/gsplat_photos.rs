@@ -9,7 +9,7 @@
 //!     [--retrieval 30] [--max-keypoints 8192] [--sift-opt key=value ...] [--match-f32] [--mask-black 12] \
 //!     [--max-angle 100] [--stream-images] [--sift-threads N] [--masks <folder>] [--camera-mask MASK.png] [--flip-mask]
 //!     [--cpu] [--cpu-sift] [--no-complete-model] [--gpu-ba] [--equirect [--equirect-independent-faces | --equirect-native]]
-//!     [--frame-step 10] [--insv-calibrate | --insv-lenses lenses.txt] [--imu FILE [--imu-frame-times CSV] [--imu-max-gap S] [--imu-frame-period S]]
+//!     [--frame-step 10] [--insv-calibrate | --insv-lenses lenses.txt] [--window-cross-lens] [--imu FILE [--imu-frame-times CSV] [--imu-max-gap S] [--imu-frame-period S]]
 //! ```
 //!
 //! `--masks` keeps SIFT keypoints off the masked-out pixels of per-image PNG
@@ -136,6 +136,8 @@ SfM:
                            both lenses' optical centres and focal lengths from it
                            (<out>/lenses.txt), then reconstruct with the calibrated lenses
   --insv-lenses FILE       with --insv: cut the faces from the lenses in this lenses.txt
+  --window-cross-lens      with --insv: the window also pairs faces across the two lenses
+                           (off: same lens only, half the pairs)
 metric scale (video frames named by frame number):
   --imu FILE               IMU log of the camera (an Insta360 video, .insv or .mp4, read
                            from its trailer; or CSV: SI, EuRoC or OverMaps360 counts);
@@ -253,6 +255,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--imu-frame-period" => sfm.imu_frame_period = Some(next()?.parse()?),
             "--imu-frame-times" => sfm.imu_frame_times = Some(PathBuf::from(next()?)),
             "--imu-max-gap" => sfm.imu_max_gap = Some(next()?.parse()?),
+            "--window-cross-lens" => sfm.window_cross_lens = true,
             "--no-mesh" => mesh = false,
             "--normal-weight" => normal_weight = next()?.parse()?,
             // Per-photo colour correction (varying exposure / white balance).

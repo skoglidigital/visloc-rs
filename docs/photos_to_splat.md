@@ -373,6 +373,11 @@ gsplat_photos --insv VID.insv --out run
   later run reuses them.
 - **Timing.** Each frame's time comes from the video's trailer. Frames 10
   apart are well inside the alignment's 1.2 s gap limit.
+- **Matching.** Past `--exhaustive-max` the window pairs a frame's faces
+  with the next frames' faces of the same lens only (`--window-cross-lens`
+  adds the pairs across the lenses). On an X5 walk those were half the
+  candidates and 2% of the verified pairs, all weak. The window never pairs
+  a loop's end with its start: give `--retrieval K` for that.
 - **Manual cut.** To cut the frames yourself, pass them with `--images`:
   `ffmpeg -i VID.insv -filter_complex "[0:v:0][0:v:1]hstack=inputs=2,select='not(mod(n\,10))'" -fps_mode passthrough -frame_pts 1 -q:v 2 frames/%06d.jpg`.
 - **On a CPU.** The defaults suit a GPU: 1600 px faces (the X5's lenses

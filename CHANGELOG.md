@@ -6,6 +6,12 @@ All notable changes to `visloc-rs` will be documented here.
 
 ### Added
 
+- With `--insv`, the matching window pairs faces of the same lens only, half
+  the candidate pairs; `--window-cross-lens` (`window_cross_lens`) restores
+  the pairs across the lenses. On a 750-frame X5 walk (window 5) those were
+  186,750 of 373,500 candidates and 2.3% of the verified pairs, with a
+  median of about 30 matches.
+
 - The IMU metric scale times each frame from the Insta360 trailer instead
   of searching a frame period and offset. The metadata's field 24 says
   which of the trailer's frame timestamps (record 4, which starts 5 to 24
