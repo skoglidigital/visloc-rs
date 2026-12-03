@@ -331,15 +331,31 @@ term, validated on the 50 OverMaps360 walks
   `imu0/data.csv` and OverMaps360's `insta360_imu.csv` are recognised by
   their headers).
 - **The frames**: each photo's file name must end in its frame number
-  (the last run of digits, e.g. ffmpeg's `%06d.jpg`). The frame period and
-  the offset to the IMU clock are searched from the gyro against the
-  model's rotations. With an `.insv` the search starts from the video's
-  frame period, so name the frames by their number in the video (ffmpeg's
-  `-frame_pts 1`). With a CSV it starts from the IMU span over the largest
-  frame number. `--imu-frame-period S` gives the starting period
-  otherwise. With `--equirect` the panoramas are the frames.
+  (the last run of digits, e.g. ffmpeg's `%06d.jpg`), counted from 0 in
+  the video. Each frame's time comes from, in order:
+  - `--imu-frame-times FILE`: a CSV whose header names a `frame` column
+    and a `t_ms` or `t_s` column, times on the IMU's clock (e.g. a
+    frame list with video times; other columns are ignored).
+  - The Insta360 video's trailer, which stamps every captured frame on the
+    IMU's clock and says which one the video starts at
+    ([insta360_imu_scale.md](insta360_imu_scale.md#frame-times-in-the-trailer)).
+    So name the frames by their number in the camera's own video (ffmpeg's
+    `-frame_pts 1`, as `--insv` cuts them), whatever the step between
+    them. One constant shift of all the times (within ±50 ms) is fitted to
+    the gyro; on an X5 it comes out about −3 ms.
+  - Otherwise the frame period and the offset to the IMU clock are searched
+    from the gyro against the model's rotations, pairing frames at most 3
+    numbers apart: from the trailer's frame period, else from the IMU span
+    over the largest frame number. `--imu-frame-period S` searches from S
+    even when the times are known: use it for a re-encoded video whose
+    frames are not the camera's (OverMaps360's every-10th-frame `.insv`).
+
+  With known times, the IMU alignment pairs consecutive frames at most
+  three times their median spacing apart; `--imu-max-gap S` sets that in
+  seconds. With `--equirect` the panoramas are the frames.
 - **The output**: the log prints the timing, the rotation residual and the
-  scale; `<out>/imu_scale.txt` lists every run. A rotation residual of more
+  scale; `<out>/imu_scale.txt` lists every run and says where the frame
+  times came from (`frame_timing trailer`, `file` or `search`). A rotation residual of more
   than a few tenths of a degree means the frames and the IMU do not match
   (wrong numbering, stabilised video).
 
@@ -355,9 +371,8 @@ gsplat_photos --insv VID.insv --out run
   29.97 fps) into `run/frames`, both lenses side by side and named by their
   number in the video. The frames are scaled to the faces' resolution, and a
   later run reuses them.
-- **Timing.** The frame timing search starts from the video's frame period,
-  from its trailer. Frames 10 apart are well inside the alignment's 1.2 s
-  gap limit.
+- **Timing.** Each frame's time comes from the video's trailer. Frames 10
+  apart are well inside the alignment's 1.2 s gap limit.
 - **Manual cut.** To cut the frames yourself, pass them with `--images`:
   `ffmpeg -i VID.insv -filter_complex "[0:v:0][0:v:1]hstack=inputs=2,select='not(mod(n\,10))'" -fps_mode passthrough -frame_pts 1 -q:v 2 frames/%06d.jpg`.
 - **On a CPU.** The defaults suit a GPU: 1600 px faces (the X5's lenses

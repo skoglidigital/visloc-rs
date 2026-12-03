@@ -9,7 +9,7 @@
 //!     [--retrieval 30] [--max-keypoints 8192] [--sift-opt key=value ...] [--match-f32] [--mask-black 12] \
 //!     [--max-angle 100] [--stream-images] [--sift-threads N] [--masks <folder>] [--camera-mask MASK.png] [--flip-mask]
 //!     [--cpu] [--cpu-sift] [--no-complete-model] [--gpu-ba] [--equirect [--equirect-independent-faces | --equirect-native]]
-//!     [--frame-step 10] [--insv-calibrate | --insv-lenses lenses.txt] [--imu FILE [--imu-frame-period S]]
+//!     [--frame-step 10] [--insv-calibrate | --insv-lenses lenses.txt] [--imu FILE [--imu-frame-times CSV] [--imu-max-gap S] [--imu-frame-period S]]
 //! ```
 //!
 //! `--masks` keeps SIFT keypoints off the masked-out pixels of per-image PNG
@@ -139,8 +139,14 @@ SfM:
 metric scale (video frames named by frame number):
   --imu FILE               IMU log of the camera (an Insta360 video, .insv or .mp4, read
                            from its trailer; or CSV: SI, EuRoC or OverMaps360 counts);
-                           scales the model to metres (<out>/imu_scale.txt)
-  --imu-frame-period S     seconds per frame number to start the timing search from
+                           scales the model to metres (<out>/imu_scale.txt). Each frame's
+                           time comes from the video's trailer, else the frame timing is
+                           searched from the gyro
+  --imu-frame-times CSV    each frame's time on the IMU's clock instead: a header with a
+                           `frame` column and a `t_ms` or `t_s` column
+  --imu-max-gap S          rotation pairs at most S seconds apart (default with known
+                           times: three times their median spacing)
+  --imu-frame-period S     search the frame timing anyway, from S seconds per frame number
 devices:
   --cpu                    extract SIFT and match on the CPU
   --cpu-sift               extract SIFT on the CPU
@@ -245,6 +251,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--frame-step" => frame_step = next()?.parse()?,
             "--imu-frame-period" => sfm.imu_frame_period = Some(next()?.parse()?),
+            "--imu-frame-times" => sfm.imu_frame_times = Some(PathBuf::from(next()?)),
+            "--imu-max-gap" => sfm.imu_max_gap = Some(next()?.parse()?),
             "--no-mesh" => mesh = false,
             "--normal-weight" => normal_weight = next()?.parse()?,
             // Per-photo colour correction (varying exposure / white balance).
