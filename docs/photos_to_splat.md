@@ -323,8 +323,10 @@ term, validated on the 50 OverMaps360 walks
 ([insta360_imu_scale.md](insta360_imu_scale.md); Rust:
 `visloc_slam::estimate_imu_scale`).
 
-- **The IMU**: an Insta360 `.insv` (the IMU and frame timestamps in its
-  trailer; only the file's end is read), or a CSV file
+- **The IMU**: an Insta360 video (the IMU and frame timestamps in its
+  trailer; only the file's end is read). It is recognised by the trailer,
+  so an `.mp4` the camera wrote (an X5 clip started over the OSC API) reads
+  like an `.insv`. Otherwise a CSV file
   `time, gx, gy, gz, ax, ay, az` in seconds, rad/s and m/s² (EuRoC's
   `imu0/data.csv` and OverMaps360's `insta360_imu.csv` are recognised by
   their headers).

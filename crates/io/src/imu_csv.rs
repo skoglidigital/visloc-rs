@@ -128,15 +128,13 @@ pub fn read_imu_csv(path: &Path) -> Result<(ImuCsv, ImuCsvLayout), ImuCsvError> 
     Ok((out, layout))
 }
 
-/// IMU samples from a file: an Insta360 `.insv` (its trailer, times from
-/// the first video frame; [`crate::insv`]) or a CSV file (the layouts above).
-/// Returns the samples and a description of the source for logs.
+/// IMU samples from a file: an Insta360 video (its trailer, times from the
+/// first video frame; [`crate::insv`]) or a CSV file (the layouts above).
+/// An Insta360 video is recognised by its trailer, so an `.mp4` the camera
+/// wrote reads like an `.insv`; an `.insv` without one is an error, not a
+/// CSV. Returns the samples and a description of the source for logs.
 pub fn read_imu_file(path: &Path) -> Result<(ImuCsv, String), Box<dyn std::error::Error>> {
-    let insv = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("insv"));
-    if insv {
+    if is_insta360_video(path)? {
         let t = crate::insv::read_insv_telemetry(path)?;
         let what = format!(
             "{} trailer, {} video frames",
@@ -148,6 +146,17 @@ pub fn read_imu_file(path: &Path) -> Result<(ImuCsv, String), Box<dyn std::error
         let (csv, layout) = read_imu_csv(path)?;
         Ok((csv, format!("{layout:?} CSV")))
     }
+}
+
+/// Whether `path` is read as an Insta360 video: it ends in an Insta360
+/// trailer, or it is named `.insv` (so a broken `.insv` reports the trailer's
+/// error instead of failing as a CSV).
+pub fn is_insta360_video(path: &Path) -> std::io::Result<bool> {
+    let insv = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("insv"));
+    Ok(insv || crate::insv::has_insta360_trailer(path)?)
 }
 
 #[cfg(test)]

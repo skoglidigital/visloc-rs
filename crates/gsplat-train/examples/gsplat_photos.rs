@@ -137,8 +137,8 @@ SfM:
                            (<out>/lenses.txt), then reconstruct with the calibrated lenses
   --insv-lenses FILE       with --insv: cut the faces from the lenses in this lenses.txt
 metric scale (video frames named by frame number):
-  --imu FILE               IMU log of the camera (Insta360 .insv, or CSV: SI, EuRoC or
-                           OverMaps360 counts);
+  --imu FILE               IMU log of the camera (an Insta360 video, .insv or .mp4, read
+                           from its trailer; or CSV: SI, EuRoC or OverMaps360 counts);
                            scales the model to metres (<out>/imu_scale.txt)
   --imu-frame-period S     seconds per frame number to start the timing search from
 devices:
