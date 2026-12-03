@@ -10,11 +10,20 @@
 //!   counts in offset binary (sign bit flipped), accelerometer then gyro in
 //!   one sensor frame, at the X5's 1024 counts per g and 16.4 counts per
 //!   deg/s (docs/insta360_imu_scale.md; checked on an X5, firmware v1.11.6).
-//! - id 4, exposure: per video frame a u64 timestamp in microseconds (the
-//!   IMU's clock) and the exposure time as f64 seconds.
+//! - id 4, exposure: per captured frame a u64 timestamp in microseconds (the
+//!   IMU's clock) and the exposure time as f64 seconds. The camera starts
+//!   capturing before the video does: on an X5 the record holds 23 or 24
+//!   frames (5.7K) or 5 (8K) before the video's first frame, and a few
+//!   after its last.
 //!
-//! Times are returned in seconds from the first video frame. Only the file's
-//! end is read, so the trailer alone (its last bytes) also works.
+//! The metadata record (id 0x101) is a protobuf message whose field 24 is
+//! the first video frame's timestamp, equal to one of the exposure record's
+//! (checked on 14 X5 clips, `.insv` and `.mp4`, 5.7K and 8K). Times are
+//! returned in seconds from that frame, so video frame `n` (ffmpeg's frame
+//! number, counted from 0) is at [`InsvTelemetry::video_frame_time`]`(n)`.
+//! Without the field, times count from the exposure record's first frame
+//! and the video frames' times are unknown. Only the file's end is read, so
+//! the trailer alone (its last bytes) also works.
 //!
 //! The metadata record (id 0x101) also holds each lens's factory
 //! calibration as `_`-separated text ([`InsvLens`]; docs/insta360_lens.md).
@@ -36,6 +45,9 @@ const FOOTER_LEN: usize = 72;
 const RECORD_IMU: u16 = 3;
 const RECORD_EXPOSURE: u16 = 4;
 const RECORD_METADATA: u16 = 0x101;
+/// The metadata message's field with the first video frame's timestamp
+/// (microseconds, the exposure record's clock).
+const METADATA_FIRST_FRAME_US: u64 = 24;
 
 /// What [`read_insv_telemetry`] returns.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,10 +56,15 @@ pub struct InsvTelemetry {
     pub camera: Option<String>,
     /// IMU samples, seconds from the first video frame, rad/s and m/s².
     pub imu: ImuCsv,
-    /// Each video frame's timestamp, seconds from the first.
+    /// Each captured frame's timestamp (the exposure record), seconds from
+    /// the first video frame; frames captured before it are negative.
     pub frame_times: Vec<f64>,
-    /// Each video frame's exposure time, seconds.
+    /// Each captured frame's exposure time, seconds.
     pub exposure: Vec<f64>,
+    /// The index in `frame_times` of the video's first frame, from the
+    /// metadata; `None` when the metadata does not give it (times then count
+    /// from `frame_times[0]`).
+    pub first_video_frame: Option<usize>,
     /// The lenses' calibration, front lens (the first video stream) first;
     /// empty when the metadata has none in the layout [`InsvLens`] reads.
     pub lenses: Vec<InsvLens>,
@@ -113,6 +130,27 @@ pub fn has_insta360_trailer(path: &Path) -> std::io::Result<bool> {
     file.seek(SeekFrom::End(-32))?;
     file.read_exact(&mut magic)?;
     Ok(&magic == INSV_MAGIC)
+}
+
+impl InsvTelemetry {
+    /// Video frame `n`'s time (ffmpeg's frame number from 0), seconds from
+    /// the first video frame on the IMU's clock: `None` when the metadata
+    /// does not say which captured frame the video starts at, or `n` is out
+    /// of the exposure record.
+    pub fn video_frame_time(&self, n: i64) -> Option<f64> {
+        let k = self.first_video_frame? as i64 + n;
+        if n < 0 || k < 0 {
+            return None;
+        }
+        self.frame_times.get(k as usize).copied()
+    }
+
+    /// The number of video frames the exposure record times (it may run a
+    /// few past the video's last); 0 without [`Self::first_video_frame`].
+    pub fn video_frames_timed(&self) -> usize {
+        self.first_video_frame
+            .map_or(0, |k| self.frame_times.len().saturating_sub(k))
+    }
 }
 
 /// Reads the IMU and the video frame times from an `.insv` file's trailer.
@@ -195,7 +233,11 @@ pub fn parse_trailer(trailer: &[u8], path: &Path) -> Result<InsvTelemetry, InsvE
             )
         })
         .collect();
-    let origin = frames[0].0;
+    let metadata_bytes = find(RECORD_METADATA);
+    let first_video_frame = metadata_bytes
+        .and_then(|m| protobuf_varint(m, METADATA_FIRST_FRAME_US))
+        .and_then(|us| frames.iter().position(|&(t, _)| t == us));
+    let origin = frames[first_video_frame.unwrap_or(0)].0;
     let seconds = |us: u64| (us as f64 - origin as f64) * 1e-6;
 
     let raw = find(RECORD_IMU).ok_or_else(|| invalid(path, "no IMU record".into()))?;
@@ -219,7 +261,7 @@ pub fn parse_trailer(trailer: &[u8], path: &Path) -> Result<InsvTelemetry, InsvE
         imu.accel.push(Vector3::new(v[0], v[1], v[2]) * accel_scale);
         imu.gyro.push(Vector3::new(v[3], v[4], v[5]) * gyro_scale);
     }
-    let metadata = find(RECORD_METADATA).map(String::from_utf8_lossy);
+    let metadata = metadata_bytes.map(String::from_utf8_lossy);
     let camera = metadata.as_deref().and_then(|text| {
         let start = text.find("Insta360")?;
         let name: String = text[start..]
@@ -233,8 +275,44 @@ pub fn parse_trailer(trailer: &[u8], path: &Path) -> Result<InsvTelemetry, InsvE
         imu,
         frame_times: frames.iter().map(|&(t, _)| seconds(t)).collect(),
         exposure: frames.iter().map(|&(_, e)| e).collect(),
+        first_video_frame,
         lenses: metadata.as_deref().map(parse_lenses).unwrap_or_default(),
     })
+}
+
+/// The first varint of top-level field `field` in a protobuf message;
+/// `None` if it is missing, or the message does not parse up to it.
+fn protobuf_varint(message: &[u8], field: u64) -> Option<u64> {
+    fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let c = *b.get(*i)?;
+            *i += 1;
+            v |= u64::from(c & 0x7f) << shift;
+            if c < 0x80 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut i = 0;
+    while i < message.len() {
+        let key = varint(message, &mut i)?;
+        let (number, wire) = (key >> 3, key & 7);
+        match wire {
+            0 => {
+                let v = varint(message, &mut i)?;
+                if number == field {
+                    return Some(v);
+                }
+            }
+            1 => i += 8,
+            2 => i += usize::try_from(varint(message, &mut i)?).ok()?,
+            5 => i += 4,
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The lenses in the metadata's text: the unified-model string
@@ -406,6 +484,98 @@ mod tests {
         assert!((t.imu.accel[0].y + STANDARD_GRAVITY).abs() < 1e-12);
         assert!((t.imu.gyro[0].x - 10f64.to_radians()).abs() < 1e-12);
         assert!((t.imu.gyro[0].y + 20f64.to_radians()).abs() < 1e-12);
+    }
+
+    /// A protobuf varint.
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out
+    }
+
+    #[test]
+    fn times_from_the_first_video_frame() {
+        // As on an X5: the exposure record starts 2 frames before the video,
+        // whose first frame the metadata's field 24 gives.
+        let mut imu = Vec::new();
+        for k in 0..3u64 {
+            imu.extend_from_slice(&(1_000_000 + 1000 * k).to_le_bytes());
+            imu.extend_from_slice(&[0u8; 12]);
+        }
+        let mut exposure = Vec::new();
+        for k in 0..6u64 {
+            exposure.extend_from_slice(&(1_000_500 + 33_368 * k).to_le_bytes());
+            exposure.extend_from_slice(&0.0005f64.to_le_bytes());
+        }
+        let first = 1_000_500 + 2 * 33_368u64;
+        let mut meta = b"\x0a\x06SERIAL\x12\x0bInsta360 X5".to_vec();
+        meta.extend(varint(7 << 3)); // field 7, varint
+        meta.extend(varint(20261202143706));
+        meta.extend(varint(25 << 3 | 1)); // field 25, 64-bit
+        meta.extend_from_slice(&[0xc0; 8]);
+        meta.extend(varint(24 << 3));
+        meta.extend(varint(first));
+        let t = parse_trailer(
+            &trailer(&[
+                (RECORD_METADATA, meta),
+                (RECORD_IMU, imu),
+                (RECORD_EXPOSURE, exposure),
+            ]),
+            Path::new("x.mp4"),
+        )
+        .unwrap();
+        assert_eq!(t.first_video_frame, Some(2));
+        assert_eq!(t.video_frames_timed(), 4);
+        assert_eq!(t.video_frame_time(0), Some(0.0));
+        assert!((t.video_frame_time(1).unwrap() - 0.033368).abs() < 1e-12);
+        assert!((t.frame_times[0] + 0.066736).abs() < 1e-12);
+        assert_eq!(t.video_frame_time(4), None);
+        assert_eq!(t.video_frame_time(-1), None);
+        // The IMU on the same origin.
+        assert!((t.imu.time[0] + 0.067236).abs() < 1e-12);
+    }
+
+    #[test]
+    fn no_video_frame_times_without_the_field() {
+        let mut exposure = Vec::new();
+        exposure.extend_from_slice(&1_000_000u64.to_le_bytes());
+        exposure.extend_from_slice(&0.0005f64.to_le_bytes());
+        let mut imu = 1_000_000u64.to_le_bytes().to_vec();
+        imu.extend_from_slice(&[0u8; 12]);
+        // Field 24 present but matching no exposure timestamp.
+        let mut meta = varint(24 << 3);
+        meta.extend(varint(999));
+        let t = parse_trailer(
+            &trailer(&[
+                (RECORD_METADATA, meta),
+                (RECORD_IMU, imu),
+                (RECORD_EXPOSURE, exposure),
+            ]),
+            Path::new("x.mp4"),
+        )
+        .unwrap();
+        assert_eq!(t.first_video_frame, None);
+        assert_eq!(t.video_frame_time(0), None);
+        assert_eq!(t.frame_times, [0.0]);
+    }
+
+    #[test]
+    fn protobuf_field_lookup() {
+        let mut m = varint(2 << 3 | 2);
+        m.extend(varint(3));
+        m.extend_from_slice(b"abc");
+        m.extend(varint(5 << 3 | 5));
+        m.extend_from_slice(&[1, 2, 3, 4]);
+        m.extend(varint(24 << 3));
+        m.extend(varint(1_802_624_576));
+        assert_eq!(protobuf_varint(&m, 24), Some(1_802_624_576));
+        assert_eq!(protobuf_varint(&m, 9), None);
+        // Text that is not a message ends the walk without a value.
+        assert_eq!(protobuf_varint(b"\xff", 24), None);
     }
 
     #[test]

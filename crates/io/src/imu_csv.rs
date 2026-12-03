@@ -136,11 +136,19 @@ pub fn read_imu_csv(path: &Path) -> Result<(ImuCsv, ImuCsvLayout), ImuCsvError> 
 pub fn read_imu_file(path: &Path) -> Result<(ImuCsv, String), Box<dyn std::error::Error>> {
     if is_insta360_video(path)? {
         let t = crate::insv::read_insv_telemetry(path)?;
-        let what = format!(
-            "{} trailer, {} video frames",
-            t.camera.as_deref().unwrap_or("Insta360"),
-            t.frame_times.len()
-        );
+        let what = match t.first_video_frame {
+            Some(_) => format!(
+                "{} trailer, {} video frames timed, times from the first",
+                t.camera.as_deref().unwrap_or("Insta360"),
+                t.video_frames_timed()
+            ),
+            None => format!(
+                "{} trailer, {} captured frames, times from the first (the video's \
+                 first frame not given)",
+                t.camera.as_deref().unwrap_or("Insta360"),
+                t.frame_times.len()
+            ),
+        };
         Ok((t.imu, what))
     } else {
         let (csv, layout) = read_imu_csv(path)?;

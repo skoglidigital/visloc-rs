@@ -211,16 +211,30 @@ pub struct PhotoSfmConfig {
     /// scale the model to metres with
     /// `visloc_slam::estimate_imu_scale` (docs/insta360_imu_scale.md). The
     /// photos must be frames of one video whose file names end in their frame
-    /// number (the last run of digits, e.g. ffmpeg's `%06d.jpg`); the frame
-    /// period and the offset to the IMU clock are searched from the gyro.
+    /// number (the last run of digits, e.g. ffmpeg's `%06d.jpg`, counted
+    /// from 0). Each frame's time comes from `imu_frame_times`, else from an
+    /// Insta360 video's trailer (when its metadata says which captured frame
+    /// the video starts at), else the frame period and the offset to the IMU
+    /// clock are searched from the gyro (also whenever `imu_frame_period` is
+    /// given).
     /// The scale applies to everything after SfM (sparse/0, splats, mesh);
     /// `<out>/port` keeps the mapper's units. Details go to
     /// `<out>/imu_scale.txt`.
     pub imu: Option<PathBuf>,
-    /// With `imu`: the frame period (seconds per frame number) the search
-    /// starts from (default: an `.insv`'s video frame period, else the IMU
-    /// span over the largest frame number).
+    /// With `imu`: search the frame timing, starting from this frame period
+    /// (seconds per frame number), even when the frames' times are known.
+    /// The search without it starts from an Insta360 video's frame period,
+    /// else the IMU span over the largest frame number.
     pub imu_frame_period: Option<f64>,
+    /// With `imu`: each frame's time on the IMU's clock, from a CSV file
+    /// with a header naming a `frame` column (the frame number) and a `t_ms`
+    /// (milliseconds) or `t_s` (seconds) column; other columns are ignored.
+    /// Overrides the times in an Insta360 trailer.
+    pub imu_frame_times: Option<PathBuf>,
+    /// With `imu`: the longest gap between the two frames of a rotation pair
+    /// in the IMU alignment, seconds (`ImuScaleConfig::max_pair_gap_s`;
+    /// default with known frame times: three times their median spacing).
+    pub imu_max_gap: Option<f64>,
     /// The images are dual-fisheye frames of this Insta360 video: its two
     /// lenses side by side, front lens (first video stream) on the left
     /// (ffmpeg's `hstack` of the streams; docs/photos_to_splat.md). Each
@@ -313,6 +327,8 @@ impl Default for PhotoSfmConfig {
             equirect_native: false,
             imu: None,
             imu_frame_period: None,
+            imu_frame_times: None,
+            imu_max_gap: None,
             insv: None,
             insv_lenses: None,
             matcher: None,
@@ -653,6 +669,50 @@ fn insv_frame_period(path: &Path) -> Option<f64> {
     steps.get(steps.len() / 2).copied()
 }
 
+/// Frame times from a CSV file ([`PhotoSfmConfig::imu_frame_times`]):
+/// frame number to seconds.
+fn read_frame_times(path: &Path) -> Result<std::collections::HashMap<i64, f64>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut lines = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty() && !l.starts_with('#'));
+    let (_, header) = lines
+        .next()
+        .ok_or_else(|| format!("{}: empty", path.display()))?;
+    let columns: Vec<&str> = header.split(',').map(str::trim).collect();
+    let column = |name: &str| columns.iter().position(|c| *c == name);
+    let frame = column("frame")
+        .ok_or_else(|| format!("{}: no `frame` column in the header", path.display()))?;
+    let (time, to_seconds) = match (column("t_s"), column("t_ms")) {
+        (Some(c), _) => (c, 1.0),
+        (None, Some(c)) => (c, 1e-3),
+        (None, None) => {
+            return Err(format!(
+                "{}: no `t_s` or `t_ms` column in the header",
+                path.display()
+            ))
+        }
+    };
+    let mut out = std::collections::HashMap::new();
+    for (i, line) in lines {
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        let bad = || format!("{}:{}: no frame number and time", path.display(), i + 1);
+        let n: i64 = fields
+            .get(frame)
+            .and_then(|f| f.parse().ok())
+            .ok_or_else(bad)?;
+        let t: f64 = fields
+            .get(time)
+            .and_then(|f| f.parse().ok())
+            .ok_or_else(bad)?;
+        if out.insert(n, t * to_seconds).is_some() {
+            return Err(format!("{}:{}: frame {n} again", path.display(), i + 1));
+        }
+    }
+    Ok(out)
+}
+
 /// Metres per SfM unit from `imu` ([`PhotoSfmConfig::imu`]). Image `i` comes
 /// from `sources[i / per_source]`, `per_source` being the number of
 /// `face_rotations` (face frame to source frame; none: one image per
@@ -667,8 +727,40 @@ fn imu_metric_scale(
     out_dir: &Path,
     log: &mut dyn FnMut(&str),
 ) -> Result<f64, EurocError> {
-    let (csv, source) =
-        visloc_io::imu_csv::read_imu_file(imu).map_err(|e| EurocError::Sfm(format!("imu: {e}")))?;
+    let fail = |m: String| EurocError::Sfm(format!("imu: {m}"));
+    // An Insta360 video's trailer: its IMU and, when the metadata says
+    // where the video starts, each video frame's time.
+    let trailer = visloc_io::imu_csv::is_insta360_video(imu)
+        .map_err(|e| fail(format!("{}: {e}", imu.display())))?
+        .then(|| visloc_io::insv::read_insv_telemetry(imu))
+        .transpose()
+        .map_err(|e| fail(e.to_string()))?;
+    let (csv, source) = match &trailer {
+        Some(t) => (
+            t.imu.clone(),
+            format!("{} trailer", t.camera.as_deref().unwrap_or("Insta360")),
+        ),
+        None => visloc_io::imu_csv::read_imu_file(imu).map_err(|e| fail(e.to_string()))?,
+    };
+    // Where each frame's time comes from.
+    enum Times {
+        File(std::collections::HashMap<i64, f64>),
+        Trailer(usize),
+        Search,
+    }
+    let times = match (&cfg.imu_frame_times, &trailer) {
+        _ if cfg.imu_frame_period.is_some() => Times::Search,
+        (Some(path), _) => Times::File(read_frame_times(path).map_err(fail)?),
+        (None, Some(t)) if t.first_video_frame.is_some() => Times::Trailer(t.video_frames_timed()),
+        _ => Times::Search,
+    };
+    let frame_time = |number: i64| -> Option<f64> {
+        match &times {
+            Times::File(table) => table.get(&number).copied(),
+            Times::Trailer(_) => trailer.as_ref()?.video_frame_time(number),
+            Times::Search => None,
+        }
+    };
     let per_source = face_rotations.len().max(1);
     let mut frames = Vec::new();
     let mut unnumbered = 0;
@@ -688,6 +780,7 @@ fn imu_metric_scale(
         let r_cw = face_rotations.get(k).map_or(face_cw, |r| r * face_cw);
         frames.push(ScaleFrame {
             number,
+            time: frame_time(number),
             rotation: r_cw.transpose(),
             centre: pose.camera_center_world().coords,
         });
@@ -697,6 +790,35 @@ fn imu_metric_scale(
             "imu: {unnumbered} registered photos have no frame number in their file name; left out"
         ));
     }
+    let timing_text = match &times {
+        Times::File(_) => {
+            let path = cfg.imu_frame_times.as_ref().unwrap();
+            if let Some(f) = frames.iter().find(|f| f.time.is_none()) {
+                return Err(fail(format!(
+                    "frame {} is not in {}",
+                    f.number,
+                    path.display()
+                )));
+            }
+            format!("per frame, from {}", path.display())
+        }
+        Times::Trailer(timed) => {
+            if let Some(f) = frames.iter().find(|f| f.time.is_none()) {
+                return Err(fail(format!(
+                    "frame {} is past the {timed} video frames the trailer of {} times \
+                     (are the photos named by their frame number in that video?)",
+                    f.number,
+                    imu.display()
+                )));
+            }
+            let first = trailer
+                .as_ref()
+                .and_then(|t| t.first_video_frame)
+                .unwrap_or(0);
+            format!("per frame, from the trailer (video frame 0 = captured frame {first})")
+        }
+        Times::Search => "searched".to_string(),
+    };
     let samples = ImuSamples {
         time: csv.time,
         gyro: csv.gyro,
@@ -707,23 +829,42 @@ fn imu_metric_scale(
     // An `.insv` times its video frames in the trailer: unless given, the
     // search starts from their period, for frames named by their number in
     // the video (ffmpeg's `-frame_pts 1`).
-    let nominal_period = cfg.imu_frame_period.or_else(|| insv_frame_period(imu));
+    let timing_tag = match times {
+        Times::File(_) => "file",
+        Times::Trailer(_) => "trailer",
+        Times::Search => "search",
+    };
+    let timing = match times {
+        Times::Search => FrameTiming::Search {
+            nominal_period: cfg.imu_frame_period.or_else(|| insv_frame_period(imu)),
+        },
+        Times::File(_) | Times::Trailer(_) => FrameTiming::PerFrame { fit_shift: true },
+    };
     let est_cfg = ImuScaleConfig {
-        timing: FrameTiming::Search { nominal_period },
+        timing,
+        max_pair_gap_s: cfg.imu_max_gap,
         ..Default::default()
     };
     let t = std::time::Instant::now();
     let e = estimate_imu_scale(&samples, &frames, &est_cfg)
         .map_err(|e| EurocError::Sfm(format!("imu: {e}")))?;
+    let pairs = e
+        .max_pair_gap_s
+        .map_or("at most 3 frame numbers apart".into(), |s| {
+            format!("at most {s:.3} s apart")
+        });
     log(&format!(
-        "imu: {} samples over {span:.1} s ({source}), {} frames; frames every {:.6} s from \
-         {:+.4} s (drift {:+.1} / {:+.1} ms), rotation residual {:.3} deg, gyro bias {:.2} deg/s",
+        "imu: {} samples over {span:.1} s ({source}), {} frames; frame times {timing_text}: \
+         every {:.6} s from {:+.4} s (drift {:+.1} / {:+.1} ms, shift {:+.2} ms), \
+         rotation pairs {pairs}, \
+         rotation residual {:.3} deg, gyro bias {:.2} deg/s",
         samples.time.len(),
         frames.len(),
         e.period,
         e.offset,
         e.drift_ms[0],
         e.drift_ms[1],
+        e.time_shift_ms,
         e.rotation_residual_deg,
         e.gyro_bias.norm().to_degrees()
     ));
@@ -740,7 +881,8 @@ fn imu_metric_scale(
         "# Metric scale from {} (docs/insta360_imu_scale.md), applied to the model\n\
          scale {:.6}\nscale_sd {:.6}\nruns {} {}\ngravity {:.4}\nframe_period {:.9}\n\
          frame_offset {:.6}\nrotation_residual_deg {:.4}\ngyro_bias_dps {:.4} {:.4} {:.4}\n\
-         drift_ms {:.2} {:.2}\nspeed_jumps {}\n# run: start_s end_s intervals scale gravity kept\n",
+         drift_ms {:.2} {:.2}\nspeed_jumps {}\nframe_timing {timing_tag}\ntime_shift_ms {:.3}\n\
+         # frame times {timing_text}; rotation pairs {pairs}\n# run: start_s end_s intervals scale gravity kept\n",
         imu.display(),
         e.scale,
         e.scale_std,
@@ -755,7 +897,8 @@ fn imu_metric_scale(
         e.gyro_bias.z.to_degrees(),
         e.drift_ms[0],
         e.drift_ms[1],
-        e.speed_jumps
+        e.speed_jumps,
+        e.time_shift_ms
     );
     for r in &e.runs {
         text += &format!(
@@ -3510,9 +3653,33 @@ fn unit_scale_descriptors(bytes: &[u8]) -> Vec<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::exif_focal_35mm;
+    use super::read_frame_times;
     use super::resize_triangle;
     use super::unit_scale_descriptors;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn reads_frame_times_from_a_csv() {
+        let path = std::env::temp_dir().join(format!("frame_times_{}.csv", std::process::id()));
+        // walk-frames' frames.csv: frame number and video time in ms.
+        std::fs::write(
+            &path,
+            "frame,pts,t_ms,lens0,lens1\n0,0,0.000,a,b\n15,15015,500.500,c,d\n",
+        )
+        .unwrap();
+        let t = read_frame_times(&path).unwrap();
+        assert_eq!(t.len(), 2);
+        assert!((t[&15] - 0.5005).abs() < 1e-12);
+        std::fs::write(&path, "# seconds\nt_s,frame\n1.25,7\n").unwrap();
+        assert_eq!(read_frame_times(&path).unwrap()[&7], 1.25);
+        std::fs::write(&path, "frame,t_s\n7,1\n7,2\n").unwrap();
+        assert!(read_frame_times(&path)
+            .unwrap_err()
+            .contains("frame 7 again"));
+        std::fs::write(&path, "frame,time\n7,1\n").unwrap();
+        assert!(read_frame_times(&path).unwrap_err().contains("t_ms"));
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn resize_triangle_matches_the_image_crate_byte_for_byte() {

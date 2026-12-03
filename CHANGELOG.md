@@ -6,6 +6,20 @@ All notable changes to `visloc-rs` will be documented here.
 
 ### Added
 
+- The IMU metric scale times each frame from the Insta360 trailer instead
+  of searching a frame period and offset. The metadata's field 24 says
+  which of the trailer's frame timestamps (record 4, which starts 5 to 24
+  frames before the video) is the video's first; times now count from it
+  (`InsvTelemetry::first_video_frame`, `video_frame_time`).
+  `FrameTiming::PerFrame` takes each `ScaleFrame::time`, fits one constant
+  shift (about −3 ms on an X5) and pairs frames by seconds
+  (`ImuScaleConfig::max_pair_gap_s`, default three times their median
+  spacing), so frames can be any number apart. `gsplat_photos` uses the
+  trailer's times by default; `--imu-frame-times FILE` (a `frame` and a
+  `t_ms`/`t_s` column) gives them for any IMU, `--imu-max-gap S` sets the
+  pair gap, and `--imu-frame-period S` still searches.
+  `imu_metric_scale --trailer-times` does the same on a COLMAP model.
+
 - The IMU readers (`--imu`, `--insv`'s metric scale) recognise an
   Insta360 video by its trailer instead of the `.insv` extension, so an
   `.mp4` the camera wrote (an X5 clip started over the OSC API, which holds

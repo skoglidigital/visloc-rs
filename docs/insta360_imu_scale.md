@@ -134,7 +134,7 @@ values are the sensor's raw counts:
 
 The `.insv` trailer also carries a timestamp for every video frame on the
 IMU's clock (record 4, with the exposure time; 29.96883 fps, within 46 µs
-of a line on 0313afa5), and the OverMaps360 files, re-encoded with every
+of a line on 0313afa5; [below](#frame-times-in-the-trailer)), and the OverMaps360 files, re-encoded with every
 10th frame (3840x3840 per lens, 1,665 frames), keep the original frames'
 timestamps in record 6 (frames 8, 18, 28, ...). The frame timing fitted from
 the gyro agrees with them within 0.4 ms.
@@ -152,6 +152,29 @@ shrinks when the camera turns within the window, so it cannot tell 1000
 from 1024. An earlier version picked the nearer of the two and chose 1000
 on nine scenes, which then recovered |g| ≈ 10.0 m/s² against 9.7–9.9
 everywhere else.
+
+## Frame times in the trailer
+
+Record 4 stamps every frame the camera captured, from before the video
+starts to a few frames past its end. The metadata record (0x101) is a
+protobuf message whose field 24 is the video's first frame's timestamp,
+equal to one of record 4's. On 14 X5 clips (firmware 1.14.21, `.insv` and
+the `.mp4` an OSC recording writes) the video starts at record 4's frame
+23 or 24 at 5.7K and frame 5 at 8K, and the records time the video's
+frames up to 3 or 4 past its last.
+
+`visloc_io::insv` counts every time from that frame
+(`InsvTelemetry::video_frame_time(n)` for video frame `n`), and
+`estimate_imu_scale` takes each frame's time with `FrameTiming::PerFrame`
+instead of searching a period and an offset. Counting from record 4's first
+frame instead put the video 0.765 s late, which the search had found as its
+offset. On a 375 s X5 walk (every 15th frame, 694 of 750 frames, the model
+already in metres) the trailer's times give the same scale as the search
+(0.9999 against 1.0000) in 0.6 s instead of 5 s, after a fitted shift of
+−3.1 ms: the stamps are that much after the images' time as the gyro sees
+it. Without the shift the rotation residual rises from 0.097° to 0.106°
+and the scale falls 0.4%. The stamps drift 7.5 ms from the video's nominal
+29.97 fps over the walk.
 
 ## Other facts about the layout
 

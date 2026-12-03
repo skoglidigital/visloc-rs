@@ -3,7 +3,8 @@
 //!
 //! cargo run --release -p visloc-slam --example imu_metric_scale -- \
 //!     <model dir> <imu.csv> [--frames TEMPLATE] [--divisor N] [--remainder R] \
-//!     [--period S [--offset S]] [--no-centre-term] [--no-gyro-bias] [--runs]
+//!     [--period S [--offset S] | --trailer-times [--no-shift]] [--max-gap S] [--no-centre-term] \
+//!     [--no-gyro-bias] [--runs]
 //!
 //! The model is `images.bin` or `images.txt` (only the poses are read). The
 //! frames used are the images whose names match `TEMPLATE`, where `{n}` stands
@@ -14,13 +15,17 @@
 //! takes view 0 of lens 0 (`--remainder 1`: lens 1). The IMU is an Insta360
 //! `.insv` (its trailer) or a CSV file (SI, EuRoC, or OverMaps360's raw
 //! counts; `visloc_io::imu_csv::read_imu_file`). Without `--period`, the
-//! frame timing is searched.
+//! frame timing is searched; with `--trailer-times` (an Insta360 video's
+//! IMU), each frame's time is the trailer's for that video frame number,
+//! shifted by a fitted constant unless `--no-shift`.
+//! `--max-gap` sets `ImuScaleConfig::max_pair_gap_s`.
 
 use std::path::Path;
 
 use nalgebra::Matrix3;
 use visloc_io::colmap::{parse_images_bin, parse_images_bin_names, parse_images_txt};
 use visloc_io::imu_csv::read_imu_file;
+use visloc_io::insv::read_insv_telemetry;
 use visloc_slam::{estimate_imu_scale, FrameTiming, ImuSamples, ImuScaleConfig, ScaleFrame};
 
 /// The frame number in `name` per `template` (`{n}` = digits), if it matches.
@@ -88,7 +93,7 @@ fn read_poses(dir: &Path) -> Vec<(String, Matrix3<f64>, nalgebra::Vector3<f64>)>
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: imu_metric_scale <model dir> <imu.csv> [--frames TEMPLATE] [--divisor N] [--remainder R] [--period S [--offset S]] [--no-centre-term] [--runs]");
+        eprintln!("usage: imu_metric_scale <model dir> <imu.csv> [--frames TEMPLATE] [--divisor N] [--remainder R] [--period S [--offset S] | --trailer-times [--no-shift]] [--max-gap S] [--no-centre-term] [--runs]");
         std::process::exit(2);
     }
     let opt = |name: &str| {
@@ -102,6 +107,17 @@ fn main() {
     let remainder: i64 = opt("--remainder").map_or(0, |v| v.parse().expect("--remainder"));
 
     let t = std::time::Instant::now();
+    let trailer = flag("--trailer-times")
+        .then(|| read_insv_telemetry(Path::new(&args[2])).expect("read the trailer"));
+    if let Some(t) = &trailer {
+        let first = t
+            .first_video_frame
+            .expect("the trailer's metadata does not say where the video starts");
+        println!(
+            "trailer: video frame 0 is captured frame {first}, {} video frames timed",
+            t.video_frames_timed()
+        );
+    }
     let poses = read_poses(Path::new(&args[1]));
     let frames: Vec<ScaleFrame> = poses
         .iter()
@@ -109,6 +125,9 @@ fn main() {
             let n = frame_number(name, &template)?;
             (n.rem_euclid(divisor) == remainder).then(|| ScaleFrame {
                 number: (n - remainder) / divisor,
+                time: trailer
+                    .as_ref()
+                    .and_then(|t| t.video_frame_time((n - remainder) / divisor)),
                 rotation: *rotation,
                 centre: *centre,
             })
@@ -131,8 +150,14 @@ fn main() {
     let mut cfg = ImuScaleConfig {
         rolling_shutter_term: !flag("--no-centre-term"),
         gyro_bias: !flag("--no-gyro-bias"),
+        max_pair_gap_s: opt("--max-gap").map(|v| v.parse().expect("--max-gap")),
         ..Default::default()
     };
+    if trailer.is_some() {
+        cfg.timing = FrameTiming::PerFrame {
+            fit_shift: !flag("--no-shift"),
+        };
+    }
     if let Some(period) = opt("--period") {
         let period: f64 = period.parse().expect("--period");
         cfg.timing = match opt("--offset") {
@@ -150,8 +175,10 @@ fn main() {
         Ok(e) => {
             let b = e.gyro_bias.map(f64::to_degrees);
             println!(
-                "timing: every {:.7} s from {:+.4} s, drift {:+.1} / {:+.1} ms; rotation residual {:.3} deg; gyro bias ({:.3}, {:.3}, {:.3}) deg/s; {} speed jumps",
-                e.period, e.offset, e.drift_ms[0], e.drift_ms[1], e.rotation_residual_deg, b.x, b.y, b.z, e.speed_jumps
+                "timing: every {:.7} s from {:+.4} s, drift {:+.1} / {:+.1} ms, shift {:+.2} ms; pairs {}; rotation residual {:.3} deg; gyro bias ({:.3}, {:.3}, {:.3}) deg/s; {} speed jumps",
+                e.period, e.offset, e.drift_ms[0], e.drift_ms[1], e.time_shift_ms,
+                e.max_pair_gap_s.map_or("<= 3 numbers apart".into(), |s| format!("<= {s:.3} s apart")),
+                e.rotation_residual_deg, b.x, b.y, b.z, e.speed_jumps
             );
             if flag("--runs") {
                 for r in &e.runs {

@@ -9,7 +9,8 @@
 //! frame number in the video, and the IMU samples (rad/s, m/s²) on the
 //! video's clock.
 //!
-//! 1. **Frame timing** `t = period · number + offset` and the
+//! 1. **Frame timing** `t = period · number + offset` (or each frame's own
+//!    time, [`FrameTiming::PerFrame`], which skips the search) and the
 //!    camera-from-IMU rotation `R_CB`: a coarse grid on the frame-to-frame
 //!    rotation angles (gyro against model), a finer grid within ±0.4% of the
 //!    period, then Nelder-Mead on the median residual of the Kabsch fit
@@ -52,6 +53,9 @@ pub struct ImuSamples {
 pub struct ScaleFrame {
     /// Frame number in the video; the frame is at `period · number + offset`.
     pub number: i64,
+    /// The frame's time on the IMU's clock, seconds, if known (e.g. from an
+    /// Insta360 trailer); used with [`FrameTiming::PerFrame`].
+    pub time: Option<f64>,
     /// World-from-camera rotation in the model.
     pub rotation: Matrix3<f64>,
     /// Camera centre in model units.
@@ -66,12 +70,24 @@ pub enum FrameTiming {
     Search { nominal_period: Option<f64> },
     /// Known: `t = period · number + offset`.
     Known { period: f64, offset: f64 },
+    /// Each frame's own [`ScaleFrame::time`], which every frame must have:
+    /// the frame numbers only order the frames, and no period or offset is
+    /// searched. With `fit_shift`, one constant shift of all the times
+    /// within ±50 ms is fitted to the gyro (the frame-to-frame rotations'
+    /// median residual), for a camera that stamps its frames a little off
+    /// the image's mean exposure (on an X5, about 3 ms late).
+    PerFrame { fit_shift: bool },
 }
 
 /// Settings for [`estimate_imu_scale`].
 #[derive(Debug, Clone)]
 pub struct ImuScaleConfig {
     pub timing: FrameTiming,
+    /// Longest gap between the two consecutive frames of a rotation pair
+    /// (the camera-from-IMU rotation and the gyro bias), seconds. `None`:
+    /// at most 3 frame numbers apart, or with [`FrameTiming::PerFrame`]
+    /// three times the median spacing of consecutive frames.
+    pub max_pair_gap_s: Option<f64>,
     /// Longest gap between consecutive frames of a run, seconds.
     pub max_gap_s: f64,
     /// Fewest intervals in a run.
@@ -96,6 +112,7 @@ impl Default for ImuScaleConfig {
             timing: FrameTiming::Search {
                 nominal_period: None,
             },
+            max_pair_gap_s: None,
             max_gap_s: 1.2,
             min_intervals: 8,
             gravity_range: (9.3, 10.3),
@@ -134,9 +151,17 @@ pub struct ImuScaleEstimate {
     pub runs: Vec<RunScale>,
     /// Median |g| of the kept runs.
     pub gravity_median: f64,
-    /// Frame timing `t = period · number + offset`.
+    /// Frame timing `t = period · number + offset` (with
+    /// [`FrameTiming::PerFrame`], the line through the first and last
+    /// frames' times, for reference).
     pub period: f64,
     pub offset: f64,
+    /// With [`FrameTiming::PerFrame`], the shift added to the frames' times,
+    /// milliseconds (0 otherwise).
+    pub time_shift_ms: f64,
+    /// The pairs' longest gap in seconds ([`ImuScaleConfig::max_pair_gap_s`]),
+    /// or `None` when they were paired by frame number.
+    pub max_pair_gap_s: Option<f64>,
     /// Camera-from-IMU rotation.
     pub camera_from_imu: Matrix3<f64>,
     /// The gyro bias taken off the gyro, rad/s in the IMU's frame (zero
@@ -146,7 +171,7 @@ pub struct ImuScaleEstimate {
     /// rotations after the fit, degrees.
     pub rotation_residual_deg: f64,
     /// Offset refitted on the first and last quarters of the frames, minus
-    /// the offset, milliseconds (`[0, 0]` with known timing).
+    /// the offset, milliseconds (`[0, 0]` with known or per-frame timing).
     pub drift_ms: [f64; 2],
     /// Intervals where the model's speed jumps (runs break there).
     pub speed_jumps: usize,
@@ -168,6 +193,11 @@ pub enum ImuScaleError {
     NoRun,
     /// No run passed the gravity check.
     NoRunPassedGravity,
+    /// [`FrameTiming::PerFrame`], and this frame number has no time.
+    NoFrameTime(i64),
+    /// [`FrameTiming::PerFrame`], and this frame's time is not after the
+    /// previous frame's.
+    FrameTimesNotIncreasing(i64),
 }
 
 impl std::fmt::Display for ImuScaleError {
@@ -178,6 +208,10 @@ impl std::fmt::Display for ImuScaleError {
             Self::NoOverlap => write!(f, "no consecutive frames overlap the IMU samples"),
             Self::NoRun => write!(f, "no run of frames long enough for the IMU alignment"),
             Self::NoRunPassedGravity => write!(f, "no run passed the gravity check"),
+            Self::NoFrameTime(n) => write!(f, "frame {n} has no time"),
+            Self::FrameTimesNotIncreasing(n) => {
+                write!(f, "frame {n}'s time is not after the previous frame's")
+            }
         }
     }
 }
@@ -199,13 +233,56 @@ pub fn estimate_imu_scale(
     if frames.len() < cfg.min_intervals + 1 {
         return Err(ImuScaleError::TooFewFrames(frames.len()));
     }
+    let per_frame = matches!(cfg.timing, FrameTiming::PerFrame { .. });
+    let own_times: Vec<f64> = if per_frame {
+        let mut times = Vec::with_capacity(frames.len());
+        for f in &frames {
+            let t = f.time.ok_or(ImuScaleError::NoFrameTime(f.number))?;
+            if times.last().is_some_and(|&last| t <= last) {
+                return Err(ImuScaleError::FrameTimesNotIncreasing(f.number));
+            }
+            times.push(t);
+        }
+        times
+    } else {
+        Vec::new()
+    };
+    let pair_gap = match (cfg.max_pair_gap_s, per_frame) {
+        (Some(s), _) => PairGap::Seconds(s),
+        (None, true) => {
+            let steps: Vec<f64> = own_times.windows(2).map(|w| w[1] - w[0]).collect();
+            PairGap::Seconds(3.0 * median(&steps) * (1.0 + 1e-6))
+        }
+        (None, false) => PairGap::Numbers(3),
+    };
+    // With per-frame times: the line through the first and last frames
+    // (reported as period and offset), the offset then moved by the shift.
+    let line = per_frame.then(|| {
+        let (first, last) = (&frames[0], frames.last().unwrap());
+        let period =
+            (own_times.last().unwrap() - own_times[0]) / (last.number - first.number) as f64;
+        (period, own_times[0] - period * first.number as f64)
+    });
     let timing = |gyro: &GyroIntegral| match cfg.timing {
         FrameTiming::Known { period, offset } => Ok((period, offset, [0.0; 2])),
         FrameTiming::Search { nominal_period } => {
             estimate_timing(&imu.time, gyro, &frames, nominal_period)
         }
+        FrameTiming::PerFrame { fit_shift } => {
+            let (period, offset) = line.unwrap();
+            let shift = if fit_shift {
+                fit_time_shift(gyro, &frames, &own_times, pair_gap)
+            } else {
+                0.0
+            };
+            Ok((period, offset + shift, [0.0; 2]))
+        }
     };
     let frame_times = |period: f64, offset: f64| -> Vec<f64> {
+        if let Some((_, line_offset)) = line {
+            let shift = offset - line_offset;
+            return own_times.iter().map(|t| t + shift).collect();
+        }
         frames
             .iter()
             .map(|f| period * f.number as f64 + offset)
@@ -215,9 +292,9 @@ pub fn estimate_imu_scale(
         |b: &Vector3<f64>| -> Vec<Vector3<f64>> { imu.gyro.iter().map(|w| w - b).collect() };
     let (mut period, mut offset, mut drift_ms) = timing(&GyroIntegral::new(&imu.time, &imu.gyro))?;
     let gyro_bias = if cfg.gyro_bias {
-        let b = estimate_gyro_bias(imu, &frames, &frame_times(period, offset));
+        let b = estimate_gyro_bias(imu, &frames, &frame_times(period, offset), pair_gap);
         (period, offset, drift_ms) = timing(&GyroIntegral::new(&imu.time, &without_bias(&b)))?;
-        estimate_gyro_bias(imu, &frames, &frame_times(period, offset))
+        estimate_gyro_bias(imu, &frames, &frame_times(period, offset), pair_gap)
     } else {
         Vector3::zeros()
     };
@@ -226,7 +303,7 @@ pub fn estimate_imu_scale(
     let times = frame_times(period, offset);
 
     // Camera-from-IMU rotation from consecutive frames (outlier-robust).
-    let pairs = rotation_pairs(&frames, &times, &gyro, 3);
+    let pairs = rotation_pairs(&frames, &times, &gyro, pair_gap);
     if pairs.rb.is_empty() {
         return Err(ImuScaleError::NoOverlap);
     }
@@ -318,6 +395,11 @@ pub fn estimate_imu_scale(
         gravity_median,
         period,
         offset,
+        time_shift_ms: line.map_or(0.0, |(_, line_offset)| (offset - line_offset) * 1e3),
+        max_pair_gap_s: match pair_gap {
+            PairGap::Seconds(s) => Some(s),
+            PairGap::Numbers(_) => None,
+        },
         camera_from_imu,
         gyro_bias,
         rotation_residual_deg,
@@ -369,8 +451,17 @@ impl<'a> GyroIntegral<'a> {
     }
 }
 
-/// Frame-to-frame rotations of consecutive frames at most `max_number_gap`
-/// numbers apart: the model's (camera frame) and the gyro's (IMU frame).
+/// How far apart two consecutive frames may be to form a rotation pair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PairGap {
+    /// At most this many frame numbers.
+    Numbers(i64),
+    /// At most this many seconds.
+    Seconds(f64),
+}
+
+/// Frame-to-frame rotations of consecutive frames at most `gap` apart: the
+/// model's (camera frame) and the gyro's (IMU frame).
 struct RotationPairs {
     rb: Vec<Vector3<f64>>,
     d_rc: Vec<Rotation3<f64>>,
@@ -382,7 +473,7 @@ fn rotation_pairs(
     frames: &[ScaleFrame],
     times: &[f64],
     gyro: &GyroIntegral,
-    max_number_gap: i64,
+    gap: PairGap,
 ) -> RotationPairs {
     let (t0, t1) = (gyro.t[0], *gyro.t.last().unwrap());
     let mut out = RotationPairs {
@@ -391,10 +482,11 @@ fn rotation_pairs(
         dt: Vec::new(),
     };
     for k in 0..frames.len() - 1 {
-        if frames[k + 1].number - frames[k].number > max_number_gap
-            || times[k] < t0
-            || times[k + 1] > t1
-        {
+        let too_far = match gap {
+            PairGap::Numbers(n) => frames[k + 1].number - frames[k].number > n,
+            PairGap::Seconds(s) => times[k + 1] - times[k] > s,
+        };
+        if too_far || times[k] < t0 || times[k + 1] > t1 {
             continue;
         }
         out.rb.push(gyro.rel(times[k], times[k + 1]).scaled_axis());
@@ -410,11 +502,16 @@ fn rotation_pairs(
 /// at the frame times `times`: [`rotation_fit`] and the least-squares bias of
 /// `R_CBᵀ r_C = r_B - b dt` over its pairs within three times the median
 /// residual, in turn, the gyro integrated again without the bias each time.
-fn estimate_gyro_bias(imu: &ImuSamples, frames: &[ScaleFrame], times: &[f64]) -> Vector3<f64> {
+fn estimate_gyro_bias(
+    imu: &ImuSamples,
+    frames: &[ScaleFrame],
+    times: &[f64],
+    gap: PairGap,
+) -> Vector3<f64> {
     let mut bias = Vector3::zeros();
     for _ in 0..4 {
         let w: Vec<Vector3<f64>> = imu.gyro.iter().map(|w| w - bias).collect();
-        let pairs = rotation_pairs(frames, times, &GyroIntegral::new(&imu.time, &w), 3);
+        let pairs = rotation_pairs(frames, times, &GyroIntegral::new(&imu.time, &w), gap);
         if pairs.rb.len() < 8 {
             break;
         }
@@ -473,6 +570,37 @@ fn rotation_fit(rb: &[Vector3<f64>], d_rc: &[Rotation3<f64>]) -> (Matrix3<f64>, 
         resid = rotation_residuals(&r, rb, d_rc);
     }
     (r, resid)
+}
+
+/// The constant shift (seconds, within ±50 ms) of the frames' `times` that
+/// minimises the median residual of the plain Kabsch fit of their rotation
+/// pairs: a 1 ms grid, then Nelder-Mead.
+fn fit_time_shift(gyro: &GyroIntegral, frames: &[ScaleFrame], times: &[f64], gap: PairGap) -> f64 {
+    let cost = |shift: f64| -> f64 {
+        if shift.abs() > 0.05 {
+            return f64::INFINITY;
+        }
+        let shifted: Vec<f64> = times.iter().map(|t| t + shift).collect();
+        let pairs = rotation_pairs(frames, &shifted, gyro, gap);
+        if pairs.rb.len() < 8 {
+            return f64::INFINITY;
+        }
+        let rc: Vec<Vector3<f64>> = pairs.d_rc.iter().map(|r| r.scaled_axis()).collect();
+        let r = kabsch(&pairs.rb, &rc);
+        median_in_place(&mut rotation_residuals(&r, &pairs.rb, &pairs.d_rc))
+    };
+    let (_, best) = (-50..=50)
+        .into_par_iter()
+        .map(|ms| (cost(ms as f64 * 1e-3), ms as f64 * 1e-3))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap();
+    nelder_mead(
+        |x| cost(x[0]),
+        vec![vec![best], vec![best + 5e-4]],
+        1e-5,
+        1e-9,
+        200,
+    )[0]
 }
 
 /// Period, offset and drift check (ms) from the gyro and the model's rotations.
@@ -830,6 +958,22 @@ mod tests {
         offset: f64,
         centre_term: Option<Vector3<f64>>,
     ) -> (ImuSamples, Vec<ScaleFrame>, Matrix3<f64>) {
+        let last = ((74.0 - offset) / period) as i64;
+        scene_at(
+            s_true,
+            1..last,
+            &|n| period * n as f64 + offset,
+            centre_term,
+        )
+    }
+
+    /// [`scene`] with frames `numbers` (but 120 to 124) at `time(number)`.
+    fn scene_at(
+        s_true: f64,
+        numbers: std::ops::Range<i64>,
+        time: &dyn Fn(i64) -> f64,
+        centre_term: Option<Vector3<f64>>,
+    ) -> (ImuSamples, Vec<ScaleFrame>, Matrix3<f64>) {
         let b_a = Vector3::new(0.05, -0.1, 0.08);
         let camera_from_imu = *Rotation3::from_euler_angles(0.17, 1.4, -0.09).matrix();
         let mut imu = ImuSamples::default();
@@ -841,11 +985,11 @@ mod tests {
             imu.accel.push(body_rotation(t).inverse() * (acc - G) + b_a);
         }
         let mut frames = Vec::new();
-        for number in 1..((74.0 - offset) / period) as i64 {
+        for number in numbers {
             if (120..125).contains(&number) {
                 continue;
             }
-            let t = period * number as f64 + offset;
+            let t = time(number);
             let rotation = body_rotation(t).matrix() * camera_from_imu.transpose();
             let mut p = position(t).0;
             if let Some(c) = centre_term {
@@ -854,6 +998,7 @@ mod tests {
             }
             frames.push(ScaleFrame {
                 number,
+                time: Some(t),
                 rotation,
                 centre: p / s_true,
             });
@@ -944,6 +1089,85 @@ mod tests {
         let est = estimate_imu_scale(&imu, &frames, &cfg).unwrap();
         assert_eq!(est.drift_ms, [0.0; 2]);
         assert!((est.scale / 0.8 - 1.0).abs() < 3e-3, "scale {}", est.scale);
+    }
+
+    #[test]
+    fn per_frame_times_skip_the_search() {
+        // Every 15th frame of a 29.97 fps video, timed by the camera with
+        // some jitter, numbered as in the video: 15 numbers apart, so the
+        // search (pairs at most 3 numbers apart) has nothing to go on.
+        let video_period = 1001.0 / 30000.0;
+        let time = |n: i64| {
+            let k = 15 * n;
+            video_period * k as f64 + 0.3 + 0.002 * (k as f64 * 0.7).sin()
+        };
+        let (imu, mut frames, camera_from_imu) = scene_at(0.8, 1..145, &time, None);
+        for f in &mut frames {
+            f.number *= 15;
+        }
+        let search = estimate_imu_scale(&imu, &frames, &ImuScaleConfig::default());
+        assert!(matches!(search, Err(ImuScaleError::TooFewFrames(_))));
+        let cfg = ImuScaleConfig {
+            timing: FrameTiming::PerFrame { fit_shift: false },
+            ..Default::default()
+        };
+        let est = estimate_imu_scale(&imu, &frames, &cfg).unwrap();
+        assert!((est.scale / 0.8 - 1.0).abs() < 3e-3, "scale {}", est.scale);
+        assert_eq!(est.time_shift_ms, 0.0);
+        assert!((est.camera_from_imu - camera_from_imu).norm() < 1e-3);
+        assert!(est.rotation_residual_deg < 0.01);
+        assert_eq!(est.drift_ms, [0.0; 2]);
+        assert!((est.period - video_period).abs() < 1e-5, "{}", est.period);
+        assert!((est.offset - 0.3).abs() < 3e-3, "offset {}", est.offset);
+        // Three times the 0.5 s spacing; the gap at 120..124 pairs nothing.
+        let gap = est.max_pair_gap_s.unwrap();
+        assert!((gap - 1.5).abs() < 0.01, "gap {gap}");
+        assert_eq!(est.runs_kept(), 2);
+    }
+
+    #[test]
+    fn fits_a_constant_shift_of_per_frame_times() {
+        // The camera stamps each frame 3 ms after the image's time.
+        let (imu, mut frames, _) = scene(0.8, 0.5, 0.3, None);
+        for f in &mut frames {
+            f.time = f.time.map(|t| t + 0.003);
+        }
+        let cfg = |fit_shift| ImuScaleConfig {
+            timing: FrameTiming::PerFrame { fit_shift },
+            ..Default::default()
+        };
+        let est = estimate_imu_scale(&imu, &frames, &cfg(true)).unwrap();
+        assert!(
+            (est.time_shift_ms + 3.0).abs() < 0.2,
+            "{}",
+            est.time_shift_ms
+        );
+        assert!((est.offset - 0.3).abs() < 2e-4, "offset {}", est.offset);
+        assert!(est.rotation_residual_deg < 0.01);
+        assert!((est.scale / 0.8 - 1.0).abs() < 3e-3, "scale {}", est.scale);
+        let unshifted = estimate_imu_scale(&imu, &frames, &cfg(false)).unwrap();
+        assert!(unshifted.rotation_residual_deg > 5.0 * est.rotation_residual_deg);
+    }
+
+    #[test]
+    fn per_frame_times_must_be_given_and_increasing() {
+        let (imu, mut frames, _) = scene(0.8, 0.5, 0.3, None);
+        let cfg = ImuScaleConfig {
+            timing: FrameTiming::PerFrame { fit_shift: true },
+            max_pair_gap_s: Some(0.6),
+            ..Default::default()
+        };
+        let n = frames[5].number;
+        frames[5].time = None;
+        assert_eq!(
+            estimate_imu_scale(&imu, &frames, &cfg).unwrap_err(),
+            ImuScaleError::NoFrameTime(n)
+        );
+        frames[5].time = frames[4].time;
+        assert_eq!(
+            estimate_imu_scale(&imu, &frames, &cfg).unwrap_err(),
+            ImuScaleError::FrameTimesNotIncreasing(n)
+        );
     }
 
     #[test]
