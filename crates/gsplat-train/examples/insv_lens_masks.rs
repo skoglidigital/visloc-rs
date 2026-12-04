@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! cargo run --release -p visloc-gsplat-train --features euroc --example insv_lens_masks -- \
-//!     OUT_DIR FRAMES_DIR [--frames 60] [--still 7] [--min-radius 0.55] [--grow 6]
+//!     OUT_DIR FRAMES_DIR [--frames 60] [--still 30] [--min-radius 0.55] [--all-round] [--grow 6]
 //! ```
 //!
 //! Takes `--frames` dual-fisheye frames (the two square lens images side by
@@ -12,9 +12,14 @@
 //! `FRAMES_DIR`, and per lens marks the pixels whose brightness hardly
 //! changes over the walk while the camera moves (standard deviation under
 //! `--still` grey levels, computed at 720 px a lens). Only pixels past
-//! `--min-radius` of the image circle's radius count, so a plain wall far
-//! ahead is not taken. The marked region is closed, cleared of specks and
-//! grown by `--grow` pixels (at 720 px) over the edge blur. Writes
+//! `--min-radius` of the image circle's radius count, and only in the lower
+//! half of the circle, where a mount below the camera shows (`--all-round`:
+//! anywhere); a plain ceiling varies about as little as a glossy helmet
+//! reflecting it. Of those, the regions that reach the circle's rim are
+//! kept (the mount enters the picture from the edge), with what they
+//! enclose against the rim filled in (a helmet's glossy middle varies
+//! more). The result is closed, cleared of specks and grown by `--grow`
+//! pixels (at 720 px) over the edge blur. Writes
 //! `OUT_DIR/front.png` and `OUT_DIR/back.png` (255 kept, 0 masked out, at the
 //! lens image's size) and `front_preview.png` / `back_preview.png` with the
 //! masked-out pixels tinted red, to look at before use. Make them once per
@@ -29,7 +34,8 @@ const WORK: u32 = 720;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let (mut out, mut dir) = (None, None);
-    let (mut count, mut still, mut min_radius, mut grow) = (60usize, 7.0f64, 0.55f64, 6i32);
+    let (mut count, mut still, mut min_radius, mut grow) = (60usize, 30.0f64, 0.55f64, 6i32);
+    let mut all_round = false;
     while let Some(a) = args.next() {
         let mut next = || args.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
@@ -37,10 +43,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--still" => still = next()?.parse()?,
             "--min-radius" => min_radius = next()?.parse()?,
             "--grow" => grow = next()?.parse()?,
+            "--all-round" => all_round = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: insv_lens_masks OUT_DIR FRAMES_DIR [--frames 60] [--still 7] \
-                     [--min-radius 0.55] [--grow 6]"
+                    "usage: insv_lens_masks OUT_DIR FRAMES_DIR [--frames 60] [--still 30] \
+                     [--min-radius 0.55] [--all-round] [--grow 6]"
                 );
                 return Ok(());
             }
@@ -111,12 +118,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (s2 / m - (s / m).powi(2)).max(0.0).sqrt()
             })
             .collect();
+        let lower = |k: usize| all_round || k as u32 / WORK >= WORK / 2;
         let mut masked: Vec<bool> = (0..n)
-            .map(|k| std[k] < still && (min_radius..1.0).contains(&radius(k)))
+            .map(|k| std[k] < still && lower(k) && (min_radius..1.0).contains(&radius(k)))
             .collect();
-        // Close small holes, drop specks, grow over the edge blur.
+        // Close small holes, drop specks.
         masked = erode(&dilate(&masked, 3), 3);
         masked = dilate(&erode(&masked, 2), 2);
+        // Keep what reaches the rim, then fill in what it encloses: all the
+        // circle the centre cannot reach without crossing it.
+        masked = touching_rim(&masked, &radius);
+        let open = flood(&masked, (WORK / 2 * WORK + WORK / 2) as usize, &radius);
+        masked = (0..n).map(|k| radius(k) < 1.0 && !open[k]).collect();
         masked = dilate(&masked, grow);
         let inside: Vec<usize> = (0..n).filter(|&k| radius(k) < 1.0).collect();
         let share = inside.iter().filter(|&&k| masked[k]).count() as f64 / inside.len() as f64;
@@ -173,6 +186,69 @@ fn spread(dir: &Path, count: usize) -> Result<Vec<PathBuf>, std::io::Error> {
     Ok((0..count)
         .map(|i| all[(i * (all.len() - 1)) / (count - 1).max(1)].clone())
         .collect())
+}
+
+/// The regions of `m` (4-connected) with a pixel at the image circle's rim.
+fn touching_rim(m: &[bool], radius: &dyn Fn(usize) -> f64) -> Vec<bool> {
+    let w = WORK as usize;
+    let mut seen = vec![false; m.len()];
+    let mut out = vec![false; m.len()];
+    for start in 0..m.len() {
+        if !m[start] || seen[start] {
+            continue;
+        }
+        let (mut region, mut stack, mut rim) = (Vec::new(), vec![start], false);
+        seen[start] = true;
+        while let Some(k) = stack.pop() {
+            region.push(k);
+            rim |= radius(k) > 0.97;
+            let (x, y) = (k % w, k / w);
+            let around = [
+                (x > 0).then(|| k - 1),
+                (x + 1 < w).then(|| k + 1),
+                (y > 0).then(|| k - w),
+                (y + 1 < w).then(|| k + w),
+            ];
+            for j in around.into_iter().flatten() {
+                if m[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        if rim {
+            region.into_iter().for_each(|k| out[k] = true);
+        }
+    }
+    out
+}
+
+/// The pixels inside the image circle reachable from `start` (4-connected)
+/// without crossing `m`.
+fn flood(m: &[bool], start: usize, radius: &dyn Fn(usize) -> f64) -> Vec<bool> {
+    let w = WORK as usize;
+    let mut reached = vec![false; m.len()];
+    if m[start] {
+        return reached;
+    }
+    let mut stack = vec![start];
+    reached[start] = true;
+    while let Some(k) = stack.pop() {
+        let (x, y) = (k % w, k / w);
+        let around = [
+            (x > 0).then(|| k - 1),
+            (x + 1 < w).then(|| k + 1),
+            (y > 0).then(|| k - w),
+            (y + 1 < w).then(|| k + w),
+        ];
+        for j in around.into_iter().flatten() {
+            if !m[j] && !reached[j] && radius(j) < 1.0 {
+                reached[j] = true;
+                stack.push(j);
+            }
+        }
+    }
+    reached
 }
 
 /// `m` grown by a disc of radius `r` pixels.
