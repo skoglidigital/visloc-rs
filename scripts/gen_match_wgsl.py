@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Generate crates/sift-gpu/src/shaders/match.wgsl (and, with --u8,
-match_u8.wgsl), the batched GPU top-2
+match_u8.wgsl; with --u8-f32, match_u8_f32.wgsl), the batched GPU top-2
 descriptor matcher, fully unrolled.
 
     python3 scripts/gen_match_wgsl.py > crates/sift-gpu/src/shaders/match.wgsl
     python3 scripts/gen_match_wgsl.py --u8 > crates/sift-gpu/src/shaders/match_u8.wgsl
+    python3 scripts/gen_match_wgsl.py --u8-f32 > crates/sift-gpu/src/shaders/match_u8_f32.wgsl
 
 Any change must keep the matches bit-identical: every dot product sums
 k = 0..dim in order, and ties go to the lower index. Check with the digest
@@ -252,6 +253,40 @@ def u8_header(h):
 // `Entry` are ignored).''' + h[first:])
 
 
+def u8_f32_header(h):
+    """The f32 header reading packed u8 descriptors: each fetched word's
+    four bytes become an f32 vec4 as the tiles are filled, and the GEMM, the
+    folds and the fused reverse stay the f32 kernel's."""
+    reps = [
+        ('var<storage, read> desc: array<vec4<f32>>;', 'var<storage, read> desc: array<vec4<u32>>;'),
+        ('        return desc[(row_off + row) * p.dim4 + kc * 4u + v];\n',
+         '        // Row stride: dim / 16 vec4<u32> of four bytes each; word `v` of\n'
+         '        // chunk `kc` holds k = 16 kc + 4 v ..= 16 kc + 4 v + 3, as the f32\n'
+         '        // kernel\'s vec4 `v` does.\n'
+         '        let w = desc[(row_off + row) * (p.dim4 / 4u) + kc][v];\n'
+         '        return vec4<f32>(\n'
+         '            f32(w & 0xFFu),\n'
+         '            f32((w >> 8u) & 0xFFu),\n'
+         '            f32((w >> 16u) & 0xFFu),\n'
+         '            f32(w >> 24u),\n'
+         '        );\n'),
+    ]
+    for a, b in reps:
+        assert a in h, a
+        h = h.replace(a, b)
+    first = h.index('\n//\n')
+    return (h[:first] + '''
+//
+// u8-f32 variant: descriptors stored as the u8 kernel's (quantised
+// COLMAP-style, four bytes per u32: a quarter of the f32 memory), turned
+// into f32 as the tiles are filled, and matched by the f32 kernel's GEMM
+// with its fused reverse top-2. The bytes' products and sums are integers
+// below 2^24 (a unit SIFT's quantised norm^2 is about 512^2), so every dot
+// product and score is exact: bit for bit the u8 kernel's, in any k order.
+// For GPUs without packed integer dot products (Metal), where
+// `dot4U8Packed` is emulated.''' + h[first:])
+
+
 def reverse_epilogue(w):
     """Per-tile reverse partials of the fused cross-check (f32 kernel)."""
     w('''        if (want_rev) {
@@ -376,7 +411,13 @@ fn top2(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 
 
 U8 = '--u8' in sys.argv[1:]
+U8_F32 = '--u8-f32' in sys.argv[1:]
 ELEM, ZERO = ('u32', '0u') if U8 else ('f32', '0.0')
 
 if __name__ == '__main__':
-    print((u8_header(HEADER) + top2_kernel()) if U8 else (HEADER + top2_kernel() + REV_REDUCE), end='')
+    if U8:
+        print(u8_header(HEADER) + top2_kernel(), end='')
+    elif U8_F32:
+        print(u8_f32_header(HEADER) + top2_kernel() + REV_REDUCE, end='')
+    else:
+        print(HEADER + top2_kernel() + REV_REDUCE, end='')

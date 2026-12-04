@@ -290,13 +290,14 @@ mod tests {
                 .collect()
         };
         let (a, b, c) = (descriptors(300, 0), descriptors(200, 3), descriptors(20, 5));
-        let matcher = GpuMatcher::new(&ctx);
         // 256 output records of 16 B.
         ctx.limits.max_storage_buffer_binding_size = 256 * 16;
-        for bank in [
-            FeatureBank::upload(&ctx, &[&a, &b, &c]).unwrap(),
-            FeatureBank::upload_u8(&ctx, &[&a, &b, &c]).unwrap(),
+        for (bank, packed_dot) in [
+            (FeatureBank::upload(&ctx, &[&a, &b, &c]).unwrap(), false),
+            (FeatureBank::upload_u8(&ctx, &[&a, &b, &c]).unwrap(), true),
+            (FeatureBank::upload_u8(&ctx, &[&a, &b, &c]).unwrap(), false),
         ] {
+            let matcher = GpuMatcher::new(&ctx).with_packed_dot(packed_dot);
             for cross in [false, true] {
                 // 300 query rows (forward), 500 with the f32 cross-check.
                 let err = matcher
@@ -398,7 +399,6 @@ mod tests {
         let empty: Vec<Vec<f32>> = Vec::new();
         let sets = [&a, &b, &d, &empty];
         let bank = FeatureBank::upload_u8(&ctx, &sets.map(|s| s.as_slice())).unwrap();
-        let matcher = GpuMatcher::new(&ctx);
         let pairs = [
             (0usize, 1usize),
             (1, 0),
@@ -408,7 +408,9 @@ mod tests {
             (3, 0),
             (0, 3),
         ];
-        for cross in [false, true] {
+        // Packed integer dot products, and the f32 kernel reading the bytes.
+        for (packed_dot, cross) in [(true, false), (true, true), (false, false), (false, true)] {
+            let matcher = GpuMatcher::new(&ctx).with_packed_dot(packed_dot);
             for ratio in [None, Some(0.8)] {
                 let gpu = matcher
                     .match_pairs(&ctx, &bank, &pairs, ratio, cross)
@@ -428,7 +430,10 @@ mod tests {
                         .collect();
                     let c: Vec<(usize, usize, u32)> =
                         cpu.iter().map(|&(q, t, d)| (q, t, d.to_bits())).collect();
-                    assert_eq!(g, c, "pair {i}->{j} ratio {ratio:?} cross {cross}");
+                    assert_eq!(
+                        g, c,
+                        "pair {i}->{j} ratio {ratio:?} cross {cross} packed dot {packed_dot}"
+                    );
                 }
             }
         }
