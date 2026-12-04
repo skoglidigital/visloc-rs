@@ -1289,6 +1289,10 @@ pub fn calibrate_insv_lenses(
             cal.focal_scales[k] *= prior.focal_scales[k];
         }
     }
+    cal.camera = telemetry.serial.clone();
+    cal.video_size = dual_fisheye::dual_fisheye_lens_size(video)
+        .ok()
+        .map(|(side, _)| side);
     let to_video = 3840.0 / size as f64;
     let past = cal.back_rotation * dual_fisheye::back_lens_rotation().transpose();
     log(&format!(
@@ -1315,6 +1319,81 @@ pub fn calibrate_insv_lenses(
         cal.reprojection[1],
     ));
     Ok(cal)
+}
+
+/// Where a lens library, the folder `dir`, keeps the calibration of camera
+/// `serial` for videos with `video_size` px lens images:
+/// `<dir>/<serial>_<video_size>px.txt` ([`calibrate_insv_lenses`]'s
+/// `lenses.txt`). A camera's lenses are calibrated once per video
+/// resolution and reused (docs/insta360_lens.md).
+pub fn insv_lens_library_file(dir: &Path, serial: &str, video_size: u32) -> PathBuf {
+    let serial: String = serial
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dir.join(format!("{serial}_{video_size}px.txt"))
+}
+
+/// The camera that recorded `video` (its serial number, from the trailer)
+/// and the side of its lens images (ffprobe): what a lens calibration
+/// holds for.
+pub fn insv_camera(video: &Path) -> Result<(String, u32), EurocError> {
+    let fail = |m: String| EurocError::Sfm(format!("insv: {}: {m}", video.display()));
+    let serial = visloc_io::insv::read_insv_telemetry(video)
+        .map_err(|e| fail(e.to_string()))?
+        .serial
+        .ok_or_else(|| fail("no serial number in the metadata".into()))?;
+    let (side, _) = dual_fisheye::dual_fisheye_lens_size(video).map_err(fail)?;
+    Ok((serial, side))
+}
+
+/// The calibration in the lens library `dir` for the camera and video
+/// resolution of `video` ([`insv_lens_library_file`]), with its file;
+/// `None` when the library has none.
+pub fn insv_lenses_from_library(
+    dir: &Path,
+    video: &Path,
+) -> Result<(PathBuf, Option<dual_fisheye::LensCalibration>), EurocError> {
+    let (serial, side) = insv_camera(video)?;
+    let file = insv_lens_library_file(dir, &serial, side);
+    if !file.exists() {
+        return Ok((file, None));
+    }
+    let text = std::fs::read_to_string(&file).map_err(|source| EurocError::Io {
+        path: file.clone(),
+        source,
+    })?;
+    let cal = dual_fisheye::LensCalibration::from_text(&text)
+        .map_err(|m| EurocError::Sfm(format!("{}: {m}", file.display())))?;
+    Ok((file, Some(cal)))
+}
+
+/// What is wrong with using calibration `cal` on `video`: made on another
+/// camera, or for another video resolution (focal lengths calibrated at
+/// one resolution are off at another; docs/insta360_lens.md). Empty when
+/// it fits, or what it was made on is not recorded.
+pub fn insv_lenses_mismatch(cal: &dual_fisheye::LensCalibration, video: &Path) -> Vec<String> {
+    let Ok((serial, side)) = insv_camera(video) else {
+        return Vec::new();
+    };
+    let mut wrong = Vec::new();
+    if let Some(camera) = cal.camera.as_deref().filter(|c| *c != serial) {
+        wrong.push(format!(
+            "made on camera {camera}, the video is from {serial}"
+        ));
+    }
+    if let Some(size) = cal.video_size.filter(|&s| s != side) {
+        wrong.push(format!(
+            "made on {size} px lens images, the video has {side} px"
+        ));
+    }
+    wrong
 }
 
 /// One photo (or panorama) decoded, oriented and scaled to `max_size`, with
@@ -3683,11 +3762,26 @@ fn unit_scale_descriptors(bytes: &[u8]) -> Vec<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::exif_focal_35mm;
+    use super::insv_lens_library_file;
     use super::insv_same_lens;
     use super::read_frame_times;
     use super::resize_triangle;
     use super::unit_scale_descriptors;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn lens_library_file_per_camera_and_resolution() {
+        let dir = Path::new("lenses");
+        assert_eq!(
+            insv_lens_library_file(dir, "IAHEA0000000AA", 2880),
+            PathBuf::from("lenses/IAHEA0000000AA_2880px.txt")
+        );
+        // Nothing in a serial number leaves the folder.
+        assert_eq!(
+            insv_lens_library_file(dir, "../x y", 3840),
+            PathBuf::from("lenses/___x_y_3840px.txt")
+        );
+    }
 
     #[test]
     fn same_lens_of_a_dual_fisheye_frame() {

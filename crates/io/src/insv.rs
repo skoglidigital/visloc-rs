@@ -48,12 +48,21 @@ const RECORD_METADATA: u16 = 0x101;
 /// The metadata message's field with the first video frame's timestamp
 /// (microseconds, the exposure record's clock).
 const METADATA_FIRST_FRAME_US: u64 = 24;
+/// The metadata message's fields with the camera's serial number and its
+/// firmware version (text; e.g. "v1.14.21_build1" on an X5).
+const METADATA_SERIAL: u64 = 1;
+const METADATA_FIRMWARE: u64 = 3;
 
 /// What [`read_insv_telemetry`] returns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsvTelemetry {
     /// The camera model in the metadata record (e.g. "Insta360 X5"), if found.
     pub camera: Option<String>,
+    /// The camera's serial number in the metadata record, if found: which
+    /// camera a lens calibration belongs to (docs/insta360_lens.md).
+    pub serial: Option<String>,
+    /// The camera's firmware version in the metadata record, if found.
+    pub firmware: Option<String>,
     /// IMU samples, seconds from the first video frame, rad/s and m/s².
     pub imu: ImuCsv,
     /// Each captured frame's timestamp (the exposure record), seconds from
@@ -79,8 +88,10 @@ pub struct InsvTelemetry {
 /// `p1, p2` (OpenCV's), then `fx, fy, cx, cy`. The video's lens image is
 /// the square around `(cx, cy)` that spans the 200° image circle
 /// (`circle_radius`) edge to edge, scaled to the video's size: checked on
-/// an X5 against the image circle's black edge, perspective views made
-/// from the frames, and the two lenses' overlap (docs/insta360_lens.md).
+/// an X5's 8K video against the image circle's black edge, perspective
+/// views made from the frames, and the two lenses' overlap. At 5.7K the
+/// image circle overflows the lens image and the scale is about 2 % off;
+/// a calibration from the video fixes it (docs/insta360_lens.md).
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsvLens {
     pub xi: f64,
@@ -272,6 +283,8 @@ pub fn parse_trailer(trailer: &[u8], path: &Path) -> Result<InsvTelemetry, InsvE
     });
     Ok(InsvTelemetry {
         camera,
+        serial: metadata_bytes.and_then(|m| protobuf_text(m, METADATA_SERIAL)),
+        firmware: metadata_bytes.and_then(|m| protobuf_text(m, METADATA_FIRMWARE)),
         imu,
         frame_times: frames.iter().map(|&(t, _)| seconds(t)).collect(),
         exposure: frames.iter().map(|&(_, e)| e).collect(),
@@ -280,9 +293,17 @@ pub fn parse_trailer(trailer: &[u8], path: &Path) -> Result<InsvTelemetry, InsvE
     })
 }
 
-/// The first varint of top-level field `field` in a protobuf message;
-/// `None` if it is missing, or the message does not parse up to it.
-fn protobuf_varint(message: &[u8], field: u64) -> Option<u64> {
+/// A top-level field's value in a protobuf message: a varint, or the bytes
+/// of a length-delimited field.
+enum ProtobufValue<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+/// The first value of top-level field `field` in a protobuf message, if it
+/// is a varint or length-delimited; `None` if it is missing, or the message
+/// does not parse up to it.
+fn protobuf_field(message: &[u8], field: u64) -> Option<ProtobufValue<'_>> {
     fn varint(b: &[u8], i: &mut usize) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
@@ -303,16 +324,42 @@ fn protobuf_varint(message: &[u8], field: u64) -> Option<u64> {
             0 => {
                 let v = varint(message, &mut i)?;
                 if number == field {
-                    return Some(v);
+                    return Some(ProtobufValue::Varint(v));
                 }
             }
             1 => i += 8,
-            2 => i += usize::try_from(varint(message, &mut i)?).ok()?,
+            2 => {
+                let len = usize::try_from(varint(message, &mut i)?).ok()?;
+                let bytes = message.get(i..i.checked_add(len)?)?;
+                if number == field {
+                    return Some(ProtobufValue::Bytes(bytes));
+                }
+                i += len;
+            }
             5 => i += 4,
             _ => return None,
         }
     }
     None
+}
+
+/// The first varint of top-level field `field` in a protobuf message.
+fn protobuf_varint(message: &[u8], field: u64) -> Option<u64> {
+    match protobuf_field(message, field)? {
+        ProtobufValue::Varint(v) => Some(v),
+        ProtobufValue::Bytes(_) => None,
+    }
+}
+
+/// Top-level field `field` of a protobuf message as text: printable ASCII,
+/// trimmed, not empty.
+fn protobuf_text(message: &[u8], field: u64) -> Option<String> {
+    let ProtobufValue::Bytes(bytes) = protobuf_field(message, field)? else {
+        return None;
+    };
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    (!text.is_empty() && text.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+        .then(|| text.to_string())
 }
 
 /// The lenses in the metadata's text: the unified-model string
@@ -512,7 +559,7 @@ mod tests {
             exposure.extend_from_slice(&0.0005f64.to_le_bytes());
         }
         let first = 1_000_500 + 2 * 33_368u64;
-        let mut meta = b"\x0a\x06SERIAL\x12\x0bInsta360 X5".to_vec();
+        let mut meta = b"\x0a\x06SERIAL\x12\x0bInsta360 X5\x1a\x0fv1.14.21_build1".to_vec();
         meta.extend(varint(7 << 3)); // field 7, varint
         meta.extend(varint(20261202143706));
         meta.extend(varint(25 << 3 | 1)); // field 25, 64-bit
@@ -529,6 +576,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.first_video_frame, Some(2));
+        assert_eq!(t.camera.as_deref(), Some("Insta360 X5"));
+        assert_eq!(t.serial.as_deref(), Some("SERIAL"));
+        assert_eq!(t.firmware.as_deref(), Some("v1.14.21_build1"));
         assert_eq!(t.video_frames_timed(), 4);
         assert_eq!(t.video_frame_time(0), Some(0.0));
         assert!((t.video_frame_time(1).unwrap() - 0.033368).abs() < 1e-12);
@@ -559,6 +609,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.first_video_frame, None);
+        assert_eq!((t.serial.as_deref(), t.firmware.as_deref()), (None, None));
         assert_eq!(t.video_frame_time(0), None);
         assert_eq!(t.frame_times, [0.0]);
     }
@@ -574,6 +625,9 @@ mod tests {
         m.extend(varint(1_802_624_576));
         assert_eq!(protobuf_varint(&m, 24), Some(1_802_624_576));
         assert_eq!(protobuf_varint(&m, 9), None);
+        assert_eq!(protobuf_text(&m, 2).as_deref(), Some("abc"));
+        assert_eq!(protobuf_varint(&m, 2), None);
+        assert_eq!(protobuf_text(&m, 24), None);
         // Text that is not a message ends the walk without a value.
         assert_eq!(protobuf_varint(b"\xff", 24), None);
     }

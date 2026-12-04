@@ -266,6 +266,48 @@ pub fn rig_face_rotations() -> [Matrix3<f64>; 10] {
     })
 }
 
+/// The side of a dual-fisheye video's square lens images (pixels), with
+/// ffprobe (on `PATH`), and whether the lenses are two streams (an X5's
+/// `.insv`; `false`: side by side in one). 2880 on an X5's 5.7K video,
+/// 3840 on its 8K.
+pub fn dual_fisheye_lens_size(video: &Path) -> Result<(u32, bool), String> {
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v"])
+        .args(["-show_entries", "stream=width,height", "-of", "csv=p=0"])
+        .arg(video)
+        .output()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "ffprobe is not on PATH: install ffmpeg".to_string()
+            } else {
+                format!("ffprobe: {e}")
+            }
+        })?;
+    if !probe.status.success() {
+        return Err(format!(
+            "ffprobe {}: {}",
+            video.display(),
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ));
+    }
+    let streams: Vec<(u32, u32)> = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (w, h) = l.trim().split_once(',')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .collect();
+    match streams.as_slice() {
+        [(w0, h0), (w1, h1), ..] if w0 == h0 && (w0, h0) == (w1, h1) => Ok((*h0, true)),
+        [(w, h)] if *w == 2 * *h => Ok((*h, false)),
+        _ => Err(format!(
+            "{}: video streams {streams:?}; expected two square lens streams or one with \
+             the lenses side by side",
+            video.display()
+        )),
+    }
+}
+
 /// Cuts every `step`-th frame of a dual-fisheye video into `dir` with ffmpeg
 /// and ffprobe (on `PATH`): both lenses side by side, front lens on the
 /// left, as `NNNNNN.jpg` named by the frame's number in the video (the
@@ -291,35 +333,7 @@ pub fn extract_dual_fisheye_frames(
             }
         })
     };
-    let probe = run(Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v"])
-        .args(["-show_entries", "stream=width,height", "-of", "csv=p=0"])
-        .arg(video))?;
-    if !probe.status.success() {
-        return Err(format!(
-            "ffprobe {}: {}",
-            video.display(),
-            String::from_utf8_lossy(&probe.stderr).trim()
-        ));
-    }
-    let streams: Vec<(u32, u32)> = String::from_utf8_lossy(&probe.stdout)
-        .lines()
-        .filter_map(|l| {
-            let (w, h) = l.trim().split_once(',')?;
-            Some((w.parse().ok()?, h.parse().ok()?))
-        })
-        .collect();
-    let (lens_size, stack) = match streams.as_slice() {
-        [(w0, h0), (w1, h1), ..] if w0 == h0 && (w0, h0) == (w1, h1) => (*h0, true),
-        [(w, h)] if *w == 2 * *h => (*h, false),
-        _ => {
-            return Err(format!(
-                "{}: video streams {streams:?}; expected two square lens streams or one with \
-                 the lenses side by side",
-                video.display()
-            ))
-        }
-    };
+    let (lens_size, stack) = dual_fisheye_lens_size(video)?;
     let natural = lenses
         .iter()
         .map(|l| natural_face_size(&FisheyeLens::from_insv(l, lens_size)))
@@ -1299,6 +1313,16 @@ pub struct LensCalibration {
     /// The observations' median reprojection error before and after
     /// (pixels).
     pub reprojection: [f64; 2],
+    /// The serial number of the camera calibrated, when known: a
+    /// calibration holds for that camera only.
+    pub camera: Option<String>,
+    /// The side of the video's lens images the calibration was made on
+    /// (2880 at 5.7K, 3840 at 8K on an X5), when known. `size` is the
+    /// frames' side, which may be scaled down from it. A camera's focal
+    /// lengths are calibrated for one video resolution: at 5.7K an X5's
+    /// lens images do not span the image circle as at 8K
+    /// (docs/insta360_lens.md).
+    pub video_size: Option<u32>,
 }
 
 impl LensCalibration {
@@ -1324,7 +1348,7 @@ impl LensCalibration {
              focal_scales {:.6} {:.6}\n\
              back_rotation {}\n\
              back_centre {:.6} {:.6} {:.6}\n\
-             reprojection_px {:.4} {:.4}\n",
+             reprojection_px {:.4} {:.4}\n{}{}",
             self.size,
             f[0],
             f[1],
@@ -1341,6 +1365,11 @@ impl LensCalibration {
             self.back_centre.z,
             self.reprojection[0],
             self.reprojection[1],
+            self.camera
+                .as_ref()
+                .map_or(String::new(), |c| format!("camera {c}\n")),
+            self.video_size
+                .map_or(String::new(), |v| format!("video_lens_size {v}\n")),
         )
     }
 
@@ -1373,6 +1402,11 @@ impl LensCalibration {
             back_rotation: Matrix3::from_row_slice(&row("back_rotation", 9)?),
             back_centre: Vector3::new(c[0], c[1], c[2]),
             reprojection: row("reprojection_px", 2).map_or([f64::NAN; 2], |r| [r[0], r[1]]),
+            camera: text
+                .lines()
+                .find_map(|l| l.strip_prefix("camera ")?.split_whitespace().next())
+                .map(str::to_string),
+            video_size: row("video_lens_size", 1).ok().map(|v| v[0] as u32),
         })
     }
 }
@@ -1720,6 +1754,8 @@ pub fn calibrate_lenses(
         back_rotation: rb.transpose(),
         back_centre: -(rb.transpose() * tb),
         reprojection: [before, median(&res)],
+        camera: None,
+        video_size: None,
     }
 }
 
@@ -2375,6 +2411,15 @@ mod tests {
         let again = LensCalibration::from_text(&cal.to_text()).unwrap();
         assert!((again.centre_offsets[1][1] - cal.centre_offsets[1][1]).abs() < 1e-3);
         assert_eq!(again.size, size);
+        assert_eq!((again.camera.clone(), again.video_size), (None, None));
+        let named = LensCalibration {
+            camera: Some("IAHEA0000000AA".into()),
+            video_size: Some(2880),
+            ..cal.clone()
+        };
+        let again = LensCalibration::from_text(&named.to_text()).unwrap();
+        assert_eq!(again.camera.as_deref(), Some("IAHEA0000000AA"));
+        assert_eq!(again.video_size, Some(2880));
         // Applied to the models, the calibration gives the true lenses.
         let ray = Vector3::new(0.3, -0.2, 0.9);
         let fixed = cal.apply(&lenses, size);
