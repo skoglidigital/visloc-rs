@@ -232,11 +232,16 @@ Without the tilt the seam shows things twice, a degree apart.
 gsplat_photos --insv VID.insv --out run --insv-calibrate
 ```
 
-`--insv-calibrate` reconstructs twice. The first run goes into
+`--insv-calibrate` reconstructs at least twice. The first run goes into
 `run/calibration`. Each lens's optical centre and focal lengths are
-calibrated from it and written to `run/lenses.txt`, and the second run
-cuts the faces from the calibrated lenses. `--insv-lenses lenses.txt` and
-`insv_stitch --lenses lenses.txt` reuse a calibration.
+calibrated from it; a run cut with that calibration
+(`run/calibration-2`, ...) is calibrated again until the focal lengths
+move less than 0.05 % (at most `--insv-calibrate-passes`, 4; from the factory model on an X5 at 5.7K it takes about four). The result
+goes to `run/lenses.txt`, and the final run cuts the faces from it. `--insv-lenses lenses.txt` and
+`insv_stitch --lenses lenses.txt` reuse a calibration. The example
+`insv_calibrate RUN VIDEO OUT.txt [--insv-lenses LENSES.txt]` calibrates
+from a run already made, without reconstructing again (`--insv-lenses`:
+the calibration that run's faces were cut with).
 
 **Once per camera.** A camera's lenses do not change between walks, but
 the calibration holds only for the camera it was made on and for one
@@ -283,6 +288,29 @@ corridors (walk A above) rather than a short one or a stairwell.
 - **The seam agrees.** On walk 0313afa5, `insv_stitch --lenses` then finds
   the back lens 2 px from where the calibration put it, against 20.5 px
   without it.
+- **The back lens's distance is held.** Left free, the back lens's distance
+  from the front one trades against the focal lengths. On an X5 at 5.7K, a
+  calibration with it free came out with focal lengths about 0.75 % short
+  (against COLMAP's refined lenses on the same frames), and the runs cut
+  from it put the back lens 5.5 cm behind the front one and stretched a
+  stairwell 2 % in height against its width. With the focal lengths 0.75 %
+  longer, the same run put the back lens 2.7 cm behind (COLMAP 2.9 cm, the
+  factory's 3.2 cm) and the stretch went (0.3 %). So where the first run is
+  in metres (its IMU scale applied), the fit holds the back lens at the
+  distance the video's factory calibration records, to 0.1 %, with its
+  direction and rotation free; otherwise it warns.
+- **Repeated until it stands still.** A calibration lands nearer the
+  focal lengths of the run it starts from, however long the fit runs (400
+  iterations end where 50 do). On an X5 at 5.7K, with the distance held:
+  from runs cut with the factory model, A gave x1.0146 / x1.0165 and B
+  x1.0117 / x1.0141; from runs cut with x1.0214 / x1.0226, A gave x1.0266 /
+  x1.0280 and B x1.0269 / x1.0296; from B cut with A's x1.0266 / x1.0280,
+  x1.0264 / x1.0293, within 0.15 %. So `--insv-calibrate` calibrates again
+  from a run cut with its result until it moves less than 0.05 %.
+  Cut with A's x1.0266 / x1.0280, A's run puts the back lens 3.6 cm
+  behind (5.3 cm with x1.0214 / x1.0226) and tags 0 to 14 53.85 m apart
+  (COLMAP 53.83 m, 53.44 m before); B's stairwell is no longer taller than
+  COLMAP's (height over width 0.994, 1.022 before).
 
 The calibration on each walk (200 frames, 640 px faces; offsets in a 3840
 px lens image):

@@ -1029,7 +1029,9 @@ fn write_back_lens(
 /// through the model the faces were cut with, and
 /// [`dual_fisheye::calibrate_lenses`] refines each lens's optical centre
 /// and focal lengths, the back lens's pose, the frames and the points, on
-/// at most 200 frames spread over the run. The result is on the factory
+/// at most 200 frames spread over the run. Where the run is in metres (its
+/// IMU scale applied), the back lens is held at the distance from the front
+/// one that the video's factory calibration records. The result is on the factory
 /// calibration (`cfg.insv_lenses` included), for `insv_lenses`
 /// (docs/insta360_lens.md).
 pub fn calibrate_insv_lenses(
@@ -1293,8 +1295,37 @@ pub fn calibrate_insv_lenses(
             seam += 1;
         }
     }
-    let mut cal =
-        dual_fisheye::calibrate_lenses(&models, size, &observations, &frames, &back_pose, &xyz);
+    // The back lens's distance from the front one as the factory measured
+    // it, held where the model is in metres (scaled by the IMU): left free,
+    // it trades against the focal lengths (docs/insta360_lens.md).
+    let recorded = (Vector3::from(back.translation) - Vector3::from(front.translation)).norm();
+    let metric = run.join("imu_scale.txt").exists();
+    let back_distance = (metric && (0.005..0.2).contains(&recorded)).then_some(recorded);
+    match back_distance {
+        Some(d) => log(&format!(
+            "insv: calibrating with the back lens held {:.1} cm from the front one (the \
+             factory's)",
+            100.0 * d
+        )),
+        None => log(&format!(
+            "insv: WARNING: calibrating with the back lens's distance free ({}): it trades \
+             against the focal lengths (docs/insta360_lens.md)",
+            if metric {
+                format!("the recorded one, {recorded:.4} m, is implausible")
+            } else {
+                "the run is not in metres".to_string()
+            }
+        )),
+    }
+    let mut cal = dual_fisheye::calibrate_lenses(
+        &models,
+        size,
+        &observations,
+        &frames,
+        &back_pose,
+        &xyz,
+        back_distance,
+    );
     if let Some(prior) = &cfg.insv_lenses {
         let s = size as f64 / prior.size.max(1) as f64;
         for k in 0..2 {

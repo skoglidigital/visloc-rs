@@ -1425,6 +1425,12 @@ impl LensCalibration {
 /// pixels differently: the offsets stand out from the poses where the
 /// lenses see widely. The cost grows with the cube of the frames: a hundred
 /// or two are plenty.
+///
+/// `back_distance`, in the points' units, holds the back lens's centre that
+/// far from the front lens's (to 0.1 %; its direction stays free). Left
+/// free, the distance trades against the focal lengths: on an X5 at 5.7K,
+/// focal lengths 0.75 % short came with the back lens 5.5 cm behind the
+/// front one instead of 3 cm, and a model 2 % too tall (docs/insta360_lens.md).
 pub fn calibrate_lenses(
     lenses: &[FisheyeLens; 2],
     size: u32,
@@ -1432,6 +1438,7 @@ pub fn calibrate_lenses(
     frames: &[(Matrix3<f64>, Vector3<f64>)],
     back: &(Matrix3<f64>, Vector3<f64>),
     points: &[Vector3<f64>],
+    back_distance: Option<f64>,
 ) -> LensCalibration {
     use nalgebra::{DMatrix, DVector, Rotation3, SMatrix, Vector2};
     // The camera-side parameters: 6 per frame but the first (rotation, then
@@ -1445,6 +1452,13 @@ pub fn calibrate_lenses(
     let mut rot: Vec<Matrix3<f64>> = frames.iter().map(|f| f.0).collect();
     let mut tr: Vec<Vector3<f64>> = frames.iter().map(|f| f.1).collect();
     let (mut rb, mut tb) = *back;
+    // The back lens's centre `-rb^T tb` started at the distance held.
+    if let Some(d) = back_distance.filter(|d| *d > 0.0) {
+        let n = tb.norm();
+        if n > 0.0 {
+            tb *= d / n;
+        }
+    }
     let mut intr = [0.0f64; 6]; // offsets (front x, y, back x, y), log scales
     let mut pts = points.to_vec();
     let mut lengths: Vec<f64> = pts.iter().map(|p| p.norm()).collect();
@@ -1516,9 +1530,14 @@ pub fn calibrate_lenses(
         e.sort_by(f64::total_cmp);
         e.get(e.len() / 2).copied().unwrap_or(f64::NAN)
     };
+    // The held distance as a residual: 1 per 0.1 % off (its centre's
+    // distance is |tb|, as rb is a rotation).
+    let held = back_distance.filter(|d| *d > 0.0);
+    let distance_residual =
+        |tb: &Vector3<f64>| held.map_or(0.0, |d| (tb.norm() / d - 1.0) * 1000.0);
     let mut res = errors(&rot, &tr, &rb, &tb, &intr, &pts);
     let before = median(&res);
-    let mut current = cost(&res);
+    let mut current = cost(&res) + distance_residual(&tb).powi(2);
     let mut lambda = 1e-3;
     for _ in 0..50 {
         // Weighted Jacobians per observation (soft-L1 as reweighting).
@@ -1654,6 +1673,25 @@ pub fn calibrate_lenses(
                     }
                 }
             }
+            if held.is_some() {
+                // d r / d tb = 1000 tb^T / (d |tb|): on the back lens's
+                // translation only.
+                let r = distance_residual(&tb);
+                let h = 1e-6 * scene;
+                let j: Vec<f64> = (0..3)
+                    .map(|k| {
+                        let mut d = Vector3::zeros();
+                        d[k] = h;
+                        (distance_residual(&(tb + d)) - distance_residual(&(tb - d))) / (2.0 * h)
+                    })
+                    .collect();
+                for a in 0..3 {
+                    g[base + 3 + a] += j[a] * r;
+                    for b in 0..3 {
+                        s[(base + 3 + a, base + 3 + b)] += j[a] * j[b];
+                    }
+                }
+            }
             let diag: Vec<f64> = (0..nc).map(|k| s[(k, k)]).collect();
             let mut point_solve: Vec<Option<(nalgebra::Matrix3<f64>, Vector3<f64>)>> =
                 vec![None; pts.len()];
@@ -1731,7 +1769,7 @@ pub fn calibrate_lenses(
                 pts2[p] = pts[p] - vi * rhs;
             }
             let res2 = errors(&rot2, &tr2, &rb2, &tb2, &intr2, &pts2);
-            let c2 = cost(&res2);
+            let c2 = cost(&res2) + distance_residual(&tb2).powi(2);
             if c2 < current {
                 let gain = (current - c2) / current.max(1e-12);
                 (rot, tr, rb, tb, intr, pts, res, current) =
@@ -2371,6 +2409,28 @@ mod tests {
             .iter()
             .map(|p| p + Vector3::new(0.01, -0.01, 0.01))
             .collect();
+        // Held at the true distance from the front lens, the back lens's
+        // centre stays there and the rest comes out the same.
+        let held = calibrate_lenses(
+            &lenses,
+            size,
+            &observations,
+            &start,
+            &start_back,
+            &start_points,
+            Some(0.032),
+        );
+        assert!(
+            (held.back_centre.norm() - 0.032).abs() < 1e-4,
+            "{}",
+            held.back_centre
+        );
+        assert!(
+            (held.focal_scales[0] - 1.002).abs() < 3e-4
+                && (held.focal_scales[1] - 0.999).abs() < 3e-4,
+            "{:?}",
+            held.focal_scales
+        );
         let cal = calibrate_lenses(
             &lenses,
             size,
@@ -2378,6 +2438,7 @@ mod tests {
             &start,
             &start_back,
             &start_points,
+            None,
         );
         for (lens, want) in [[4.0, -3.0], [2.0, 5.5]].iter().enumerate() {
             let got = cal.centre_offsets[lens];
