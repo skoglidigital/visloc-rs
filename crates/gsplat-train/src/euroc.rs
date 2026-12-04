@@ -397,7 +397,13 @@ pub(crate) fn run_colmap_port(
             .reconstruction
             .export_colmap_text(&model_dir)
             .map_err(|e| err(e.to_string()))?;
-        models.push(read_port_model(&model_dir, features).map_err(err)?);
+        let mut model = read_port_model(&model_dir, features).map_err(err)?;
+        // `points3D.txt` carries no errors (its writer leaves ERROR at 0).
+        model.2 = run.models[k]
+            .reconstruction
+            .compute_mean_reprojection_error()
+            .unwrap_or(f64::NAN);
+        models.push(model);
     }
     Ok(models)
 }
@@ -487,7 +493,6 @@ fn read_port_model(model_dir: &Path, features: &[FeatureSet]) -> Result<PortMode
     let points_txt =
         std::fs::read_to_string(model_dir.join("points3D.txt")).map_err(|e| e.to_string())?;
     let mut tracks = Vec::new();
-    let (mut err_sum, mut err_n) = (0.0, 0usize);
     for line in points_txt.lines().filter(|l| !l.starts_with('#')) {
         let t: Vec<&str> = line.split_whitespace().collect();
         if t.len() < 8 {
@@ -496,10 +501,6 @@ fn read_port_model(model_dir: &Path, features: &[FeatureSet]) -> Result<PortMode
         let xyz: Vec<f64> = t[1..4].iter().filter_map(|x| x.parse().ok()).collect();
         if xyz.len() != 3 {
             continue;
-        }
-        if let Ok(e) = t[7].parse::<f64>() {
-            err_sum += e;
-            err_n += 1;
         }
         let observations = t[8..]
             .chunks_exact(2)
@@ -514,7 +515,8 @@ fn read_port_model(model_dir: &Path, features: &[FeatureSet]) -> Result<PortMode
             observations,
         });
     }
-    Ok((poses, tracks, err_sum / err_n.max(1) as f64))
+    // The mean reprojection error is filled in from the reconstruction.
+    Ok((poses, tracks, f64::NAN))
 }
 
 /// Load `export_colmap_db.py` output: per-frame keypoints (no descriptors)
