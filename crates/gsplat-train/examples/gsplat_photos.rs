@@ -39,10 +39,13 @@
 //! scales the model to metres (docs/photos_to_splat.md). Without
 //! `--images`, every `--frame-step`-th frame is cut from the video with
 //! ffmpeg into `<out>/frames` (kept and reused by later runs).
-//! `--insv-calibrate` reconstructs twice: first into `<out>/calibration`,
-//! from which both lenses' optical centres and focal lengths are
-//! calibrated (`<out>/lenses.txt`), then with the faces cut from the
-//! calibrated lenses; `--insv-lenses` takes such a `lenses.txt` instead.
+//! `--insv-calibrate` reconstructs first into `<out>/calibration`, from
+//! which both lenses' optical centres and focal lengths are calibrated,
+//! and again from the faces cut with that calibration
+//! (`<out>/calibration-2`, ...) until the focal lengths change by less
+//! than 0.05 % or `--insv-calibrate-passes` (4) runs are made; the result
+//! (`<out>/lenses.txt`) then cuts the faces of the final run.
+//! `--insv-lenses` takes such a `lenses.txt` instead.
 //! `--insv-lens-dir` keeps one per camera and video resolution: a run
 //! takes its camera's from there, and `--insv-calibrate` adds it there
 //! (docs/insta360_lens.md).
@@ -139,6 +142,11 @@ SfM:
   --insv-calibrate         with --insv: reconstruct once into <out>/calibration, calibrate
                            both lenses' optical centres and focal lengths from it
                            (<out>/lenses.txt), then reconstruct with the calibrated lenses
+  --insv-calibrate-passes 4
+                           with --insv-calibrate: calibrate again from a run cut with the
+                           calibration, up to N runs, until the focal lengths change by
+                           less than 0.05 % (a calibration lands nearer the run it starts
+                           from; docs/insta360_lens.md)
   --insv-lenses FILE       with --insv: cut the faces from the lenses in this lenses.txt
   --insv-lens-dir DIR      with --insv: a lens library, one lenses.txt per camera and video
                            resolution (<serial>_<side>px.txt). Without --insv-lenses the
@@ -179,6 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut appearance = false;
     let mut frame_step = 10u32;
     let mut insv_calibrate = false;
+    let mut insv_calibrate_passes = 4usize;
     let mut insv_lens_dir: Option<PathBuf> = None;
     let (mut back_images, mut back_camera, mut back_mask) = (None, None, None);
     while let Some(a) = args.next() {
@@ -256,6 +265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--imu" => sfm.imu = Some(PathBuf::from(next()?)),
             "--insv" => sfm.insv = Some(PathBuf::from(next()?)),
             "--insv-calibrate" => insv_calibrate = true,
+            "--insv-calibrate-passes" => insv_calibrate_passes = next()?.parse::<usize>()?.max(1),
             "--insv-lens-dir" => insv_lens_dir = Some(PathBuf::from(next()?)),
             "--insv-lens-masks" => {
                 let front = PathBuf::from(next()?);
@@ -358,14 +368,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if sfm.insv.is_none() {
             return Err("--insv-calibrate needs --insv".into());
         }
-        let first = out.join("calibration");
-        std::fs::create_dir_all(&first)?;
-        println!(
-            "insv: reconstructing into {} to calibrate the lenses",
-            first.display()
-        );
-        build_photo_dataset(&images, &first, &sfm, &mut |m: &str| println!("{m}"))?;
-        let cal = calibrate_insv_lenses(&first, &sfm, &mut |m: &str| println!("{m}"))?;
+        // Each pass calibrates from a run cut with the previous pass's
+        // lenses (the factory model, or --insv-lenses, first): a calibration
+        // lands nearer the focal lengths of the run it starts from, so it
+        // is repeated until it stands still (docs/insta360_lens.md).
+        let mut cal = None;
+        for pass in 1..=insv_calibrate_passes {
+            let first = if pass == 1 {
+                out.join("calibration")
+            } else {
+                out.join(format!("calibration-{pass}"))
+            };
+            std::fs::create_dir_all(&first)?;
+            println!(
+                "insv: calibration pass {pass}/{insv_calibrate_passes}: reconstructing into {}",
+                first.display()
+            );
+            build_photo_dataset(&images, &first, &sfm, &mut |m: &str| println!("{m}"))?;
+            let next = calibrate_insv_lenses(&first, &sfm, &mut |m: &str| println!("{m}"))?;
+            let start = sfm
+                .insv_lenses
+                .as_ref()
+                .map_or([1.0; 2], |c| c.focal_scales);
+            let change = (0..2)
+                .map(|k| (next.focal_scales[k] / start[k] - 1.0).abs())
+                .fold(0.0, f64::max);
+            println!(
+                "insv: calibration pass {pass}: focal lengths x{:.4} / x{:.4}, {:.3} % from \
+                 the lenses the pass's run was cut with",
+                next.focal_scales[0],
+                next.focal_scales[1],
+                100.0 * change
+            );
+            sfm.insv_lenses = Some(next.clone());
+            cal = Some(next);
+            if change < 5e-4 {
+                break;
+            }
+            if pass == insv_calibrate_passes {
+                println!(
+                    "insv: WARNING: the calibration still moved {:.3} % in its last pass \
+                     (--insv-calibrate-passes {insv_calibrate_passes})",
+                    100.0 * change
+                );
+            }
+        }
+        let cal = cal.expect("at least one pass");
         std::fs::write(out.join("lenses.txt"), cal.to_text())?;
         if let (Some(dir), Some(video)) = (&insv_lens_dir, &sfm.insv) {
             let (serial, side) = insv_camera(video)?;
