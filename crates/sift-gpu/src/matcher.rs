@@ -216,7 +216,8 @@ impl GpuMatcher {
     /// about 1.6x faster than f32 on an NVIDIA L4. Metal has none and naga
     /// emulates them: 13x slower than f32 there (50 vs 3.9 ms a pair at
     /// 4,400 SIFT on an Apple M2 Max). Without them a u8 bank is matched in
-    /// f32 arithmetic instead, exactly all the same.
+    /// f32 arithmetic instead, with the same results and as fast as an f32
+    /// bank (5.3 against 5.9 ms a pair there).
     pub fn prefers_u8(ctx: &GpuContext) -> bool {
         ctx.adapter_info.backend != wgpu::Backend::Metal
     }

@@ -126,12 +126,15 @@ pub struct PhotoSfmConfig {
     /// Extra SIFT `key=value` settings (see `euroc::apply_sift_override`),
     /// e.g. `affine=1` / `domain_size_pooling=1` for wide-baseline captures.
     pub sift_overrides: Vec<String>,
-    /// Match on the GPU with descriptors quantised to u8 like COLMAP (exact
-    /// integer dot products, a quarter of the descriptor memory), or with
-    /// f32 descriptors. `None`: u8 where the GPU is faster at it
-    /// ([`visloc_sift_gpu::GpuMatcher::prefers_u8`]: about 1.6x on an
-    /// NVIDIA L4), f32 on Metal (13x faster there). The two keep 99 % of
-    /// the same matches. The CPU fallback always matches f32.
+    /// Match on the GPU with descriptors quantised to u8 like COLMAP (a
+    /// quarter of the descriptor memory: A's 7,500 lens faces in one bank
+    /// instead of 8 blocks), or with f32 descriptors. `None`: u8. GPUs with
+    /// packed integer dot products match the bytes with them (about 1.6x
+    /// faster than f32 on an NVIDIA L4); others, Metal among them, in f32
+    /// arithmetic, as fast as f32 ([`visloc_sift_gpu::GpuMatcher::prefers_u8`]).
+    /// VLFeat's descriptors are bytes, so both find the same matches there;
+    /// other f32 descriptors keep 99 % of them. The CPU fallback always
+    /// matches f32.
     pub match_u8: Option<bool>,
     /// Treat near-black regions (every channel at most this value, larger
     /// than a few pixels) as masked out, e.g. the people and cars some
@@ -3004,17 +3007,20 @@ pub fn build_photo_dataset(
     #[cfg(feature = "gpu")]
     let match_u8 = gpu_sift.as_ref().is_some_and(|g| {
         let ctx = g.context();
-        let u8 = cfg
-            .match_u8
-            .unwrap_or_else(|| visloc_sift_gpu::GpuMatcher::prefers_u8(ctx));
+        let u8 = cfg.match_u8.unwrap_or(true);
         log(&format!(
-            "gpu matching: {} descriptors on {:?} ({})",
+            "gpu matching: {} descriptors on {:?}{} ({})",
             if u8 { "u8" } else { "f32" },
             ctx.adapter_info.backend,
+            match (u8, visloc_sift_gpu::GpuMatcher::prefers_u8(ctx)) {
+                (true, true) => ", packed integer dot products",
+                (true, false) => ", in f32 arithmetic",
+                _ => "",
+            },
             if cfg.match_u8.is_some() {
                 "as asked"
             } else {
-                "the faster there"
+                "the default"
             }
         ));
         u8
