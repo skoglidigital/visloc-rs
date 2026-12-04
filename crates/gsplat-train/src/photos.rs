@@ -3130,13 +3130,21 @@ pub fn build_photo_dataset(
         #[cfg(feature = "gpu")]
         let gpu_match = gpu_sift.as_ref().and_then(|g| {
             let ctx = g.context();
-            let owned: Vec<std::borrow::Cow<'_, [Vec<f32>]>> =
-                imgs.par_iter().map(|&i| descriptors(i)).collect();
-            let sets: Vec<&[Vec<f32>]> = owned.iter().map(|d| d.as_ref()).collect();
-            let bank = if match_u8 {
-                visloc_sift_gpu::FeatureBank::upload_u8(ctx, &sets)
+            let bank = if match_u8 && byte_scale {
+                // VLFeat's bytes are the u8 bank already: upload them as they
+                // are, without f32 copies of every descriptor (16.7 GiB for
+                // 7,500 images at 4,340 keypoints).
+                let sets: Vec<&[u8]> = imgs.iter().map(|&i| desc_bytes[i].as_slice()).collect();
+                visloc_sift_gpu::FeatureBank::upload_u8_bytes(ctx, &sets, SIFT_DIM)
             } else {
-                visloc_sift_gpu::FeatureBank::upload(ctx, &sets)
+                let owned: Vec<std::borrow::Cow<'_, [Vec<f32>]>> =
+                    imgs.par_iter().map(|&i| descriptors(i)).collect();
+                let sets: Vec<&[Vec<f32>]> = owned.iter().map(|d| d.as_ref()).collect();
+                if match_u8 {
+                    visloc_sift_gpu::FeatureBank::upload_u8(ctx, &sets)
+                } else {
+                    visloc_sift_gpu::FeatureBank::upload(ctx, &sets)
+                }
             };
             bank.ok()
                 .map(|bank| (ctx, bank, visloc_sift_gpu::GpuMatcher::new(ctx)))

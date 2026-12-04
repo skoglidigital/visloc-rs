@@ -48,6 +48,68 @@ impl FeatureBank {
         Self::upload_as(ctx, images, true)
     }
 
+    /// Upload COLMAP-style u8 descriptors as they are (`dim` bytes per
+    /// descriptor, one slice per image, as VLFeat SIFT returns them): the
+    /// bank of [`FeatureBank::upload_u8`] for descriptors `b / 512`, without
+    /// building f32 descriptors or a host copy of the packed words. Each
+    /// image is written straight from its slice (bytes in memory order are
+    /// the packed little-endian words), flushing the queue's staging every
+    /// ~256 MiB, so the upload costs about the bank itself on top of the
+    /// caller's bytes. `dim` must be a multiple of 64.
+    pub fn upload_u8_bytes(
+        ctx: &GpuContext,
+        images: &[&[u8]],
+        dim: usize,
+    ) -> Result<Self, SiftGpuError> {
+        if dim == 0
+            || !dim.is_multiple_of(64)
+            || images.iter().any(|d| !d.len().is_multiple_of(dim))
+        {
+            return Err(SiftGpuError::Unsupported);
+        }
+        let mut offsets = Vec::with_capacity(images.len());
+        let mut counts = Vec::with_capacity(images.len());
+        let total: usize = images.iter().map(|d| d.len()).sum();
+        let mut norm_sq: Vec<f32> = Vec::with_capacity(total / dim);
+        for d in images {
+            offsets.push(norm_sq.len());
+            counts.push(d.len() / dim);
+            norm_sq.extend(d.chunks_exact(dim).map(|row| {
+                // At most 255^2 * dim: exact in f32 for dim < 258.
+                row.iter()
+                    .map(|&b| u32::from(b) * u32::from(b))
+                    .sum::<u32>() as f32
+            }));
+        }
+        let dev = &ctx.device;
+        let use_ = wgpu::BufferUsages::empty();
+        let desc = storage(dev, "bank-desc", total as u64, use_);
+        const FLUSH: usize = 256 << 20;
+        let (mut at, mut pending) = (0u64, 0usize);
+        for d in images.iter().filter(|d| !d.is_empty()) {
+            ctx.queue.write_buffer(&desc, at, d);
+            at += d.len() as u64;
+            pending += d.len();
+            if pending >= FLUSH {
+                ctx.queue.submit(std::iter::empty());
+                let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+                pending = 0;
+            }
+        }
+        let norms = storage(dev, "bank-norms", (norm_sq.len() * 4) as u64, use_);
+        ctx.queue
+            .write_buffer(&norms, 0, bytemuck::cast_slice(&norm_sq));
+        Ok(Self {
+            desc,
+            norms,
+            offsets,
+            counts,
+            dim,
+            norm_sq,
+            quantized: true,
+        })
+    }
+
     fn upload_as(
         ctx: &GpuContext,
         images: &[&[Vec<f32>]],

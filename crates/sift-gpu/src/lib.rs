@@ -399,6 +399,18 @@ mod tests {
         let empty: Vec<Vec<f32>> = Vec::new();
         let sets = [&a, &b, &d, &empty];
         let bank = FeatureBank::upload_u8(&ctx, &sets.map(|s| s.as_slice())).unwrap();
+        // The same bank uploaded from the bytes themselves.
+        let bytes: Vec<Vec<u8>> = sets
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .flatten()
+                    .map(|x| (x * 512.0).round().clamp(0.0, 255.0) as u8)
+                    .collect()
+            })
+            .collect();
+        let byte_slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+        let byte_bank = FeatureBank::upload_u8_bytes(&ctx, &byte_slices, 128).unwrap();
         let pairs = [
             (0usize, 1usize),
             (1, 0),
@@ -415,6 +427,10 @@ mod tests {
                 let gpu = matcher
                     .match_pairs(&ctx, &bank, &pairs, ratio, cross)
                     .unwrap();
+                let from_bytes = matcher
+                    .match_pairs(&ctx, &byte_bank, &pairs, ratio, cross)
+                    .unwrap();
+                assert_eq!(gpu, from_bytes, "byte upload, packed dot {packed_dot}");
                 for (p, &(i, j)) in pairs.iter().enumerate() {
                     let mut cpu = cpu_u8_matches(sets[i], sets[j], ratio);
                     if cross {
