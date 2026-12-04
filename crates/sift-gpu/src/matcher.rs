@@ -5,9 +5,10 @@
 //! dispatch: the GPU computes per-row top-2 scores, the host applies the
 //! ratio test and the cross-check. A bank uploaded with
 //! [`FeatureBank::upload_u8`] matches COLMAP-style u8 descriptors with exact
-//! integer dot products instead (about 1.6x faster on an NVIDIA L4, but
-//! 13x slower on Metal, which has no packed integer dot product; see
-//! [`GpuMatcher::prefers_u8`]).
+//! integer dot products instead (about 1.6x faster on an NVIDIA L4), or,
+//! on a GPU without packed integer dot products (Metal), with the f32
+//! kernel reading the bytes: the same matches from a quarter of the memory
+//! ([`GpuMatcher::prefers_u8`]).
 
 use visloc_gsplat_render::GpuContext;
 use visloc_vision::matching::DescriptorMatch;
@@ -45,6 +46,68 @@ impl FeatureBank {
     /// the f32 descriptor scale). Dimension must be a multiple of 64.
     pub fn upload_u8(ctx: &GpuContext, images: &[&[Vec<f32>]]) -> Result<Self, SiftGpuError> {
         Self::upload_as(ctx, images, true)
+    }
+
+    /// Upload COLMAP-style u8 descriptors as they are (`dim` bytes per
+    /// descriptor, one slice per image, as VLFeat SIFT returns them): the
+    /// bank of [`FeatureBank::upload_u8`] for descriptors `b / 512`, without
+    /// building f32 descriptors or a host copy of the packed words. Each
+    /// image is written straight from its slice (bytes in memory order are
+    /// the packed little-endian words), flushing the queue's staging every
+    /// ~256 MiB, so the upload costs about the bank itself on top of the
+    /// caller's bytes. `dim` must be a multiple of 64.
+    pub fn upload_u8_bytes(
+        ctx: &GpuContext,
+        images: &[&[u8]],
+        dim: usize,
+    ) -> Result<Self, SiftGpuError> {
+        if dim == 0
+            || !dim.is_multiple_of(64)
+            || images.iter().any(|d| !d.len().is_multiple_of(dim))
+        {
+            return Err(SiftGpuError::Unsupported);
+        }
+        let mut offsets = Vec::with_capacity(images.len());
+        let mut counts = Vec::with_capacity(images.len());
+        let total: usize = images.iter().map(|d| d.len()).sum();
+        let mut norm_sq: Vec<f32> = Vec::with_capacity(total / dim);
+        for d in images {
+            offsets.push(norm_sq.len());
+            counts.push(d.len() / dim);
+            norm_sq.extend(d.chunks_exact(dim).map(|row| {
+                // At most 255^2 * dim: exact in f32 for dim < 258.
+                row.iter()
+                    .map(|&b| u32::from(b) * u32::from(b))
+                    .sum::<u32>() as f32
+            }));
+        }
+        let dev = &ctx.device;
+        let use_ = wgpu::BufferUsages::empty();
+        let desc = storage(dev, "bank-desc", total as u64, use_);
+        const FLUSH: usize = 256 << 20;
+        let (mut at, mut pending) = (0u64, 0usize);
+        for d in images.iter().filter(|d| !d.is_empty()) {
+            ctx.queue.write_buffer(&desc, at, d);
+            at += d.len() as u64;
+            pending += d.len();
+            if pending >= FLUSH {
+                ctx.queue.submit(std::iter::empty());
+                let _ = dev.poll(wgpu::PollType::wait_indefinitely());
+                pending = 0;
+            }
+        }
+        let norms = storage(dev, "bank-norms", (norm_sq.len() * 4) as u64, use_);
+        ctx.queue
+            .write_buffer(&norms, 0, bytemuck::cast_slice(&norm_sq));
+        Ok(Self {
+            desc,
+            norms,
+            offsets,
+            counts,
+            dim,
+            norm_sq,
+            quantized: true,
+        })
     }
 
     fn upload_as(
@@ -124,8 +187,15 @@ struct Top2 {
 pub struct GpuMatcher {
     pipeline: wgpu::ComputePipeline,
     reduce: wgpu::ComputePipeline,
-    /// Forward-only top-2 over u8 banks ([`FeatureBank::upload_u8`]).
+    /// Forward-only top-2 over u8 banks ([`FeatureBank::upload_u8`]) with
+    /// packed integer dot products.
     pipeline_u8: wgpu::ComputePipeline,
+    /// Top-2 with the fused reverse over u8 banks in f32 arithmetic, for
+    /// GPUs without packed integer dot products (exact all the same).
+    pipeline_u8_f32: wgpu::ComputePipeline,
+    /// Whether u8 banks match with packed integer dot products
+    /// ([`Self::prefers_u8`]) or in f32.
+    packed_dot: bool,
 }
 
 /// Rows of output per dispatch batch (16 B each).
@@ -141,11 +211,13 @@ struct PairTops {
 }
 
 impl GpuMatcher {
-    /// Whether a u8 bank ([`FeatureBank::upload_u8`]) matches faster than an
-    /// f32 one on `ctx`'s GPU. It does where the GPU has packed integer dot
-    /// products (`dot4U8Packed`: about 1.6x on an NVIDIA L4). Metal has
-    /// none, so naga emulates them, and there u8 was 13x slower than f32
-    /// (50 vs 3.9 ms a pair at 4,400 SIFT on an Apple M2 Max).
+    /// Whether `ctx`'s GPU has fast packed integer dot products
+    /// (`dot4U8Packed`), which match a u8 bank ([`FeatureBank::upload_u8`])
+    /// about 1.6x faster than f32 on an NVIDIA L4. Metal has none and naga
+    /// emulates them: 13x slower than f32 there (50 vs 3.9 ms a pair at
+    /// 4,400 SIFT on an Apple M2 Max). Without them a u8 bank is matched in
+    /// f32 arithmetic instead, with the same results and as fast as an f32
+    /// bank (5.3 against 5.9 ms a pair there).
     pub fn prefers_u8(ctx: &GpuContext) -> bool {
         ctx.adapter_info.backend != wgpu::Backend::Metal
     }
@@ -171,11 +243,22 @@ impl GpuMatcher {
         };
         let f32_module = module("match", include_str!("shaders/match.wgsl"));
         let u8_module = module("match-u8", include_str!("shaders/match_u8.wgsl"));
+        let u8_f32_module = module("match-u8-f32", include_str!("shaders/match_u8_f32.wgsl"));
         Self {
             pipeline: pipe(&f32_module, "top2"),
             reduce: pipe(&f32_module, "rev_reduce"),
             pipeline_u8: pipe(&u8_module, "top2"),
+            pipeline_u8_f32: pipe(&u8_f32_module, "top2"),
+            packed_dot: Self::prefers_u8(ctx),
         }
+    }
+
+    /// This matcher with u8 banks matched by packed integer dot products
+    /// (`true`) or in f32 (`false`), whatever [`Self::prefers_u8`] says:
+    /// for tests and benchmarks.
+    pub fn with_packed_dot(mut self, packed_dot: bool) -> Self {
+        self.packed_dot = packed_dot;
+        self
     }
 
     /// Match image `i` (query) against image `j` (train) for every `(i, j)`
@@ -183,8 +266,9 @@ impl GpuMatcher {
     /// `cross_check`, `CrossCheckMatcher::new(BruteForceMatcher { ratio })`
     /// (up to f32 summation order in the dot products; for a u8 bank, of the
     /// quantised descriptors, exactly). The cross-check's reverse direction
-    /// reuses the forward dot products (f32), or matches the swapped entries
-    /// in the same dispatch (u8).
+    /// reuses the forward dot products (f32, and u8 without packed dot
+    /// products), or matches the swapped entries in the same dispatch (u8
+    /// with them).
     ///
     /// Fails with [`SiftGpuError::PairTooLarge`] when the outputs of one pair
     /// do not fit the device's storage binding limit, and with
@@ -277,7 +361,7 @@ impl GpuMatcher {
         pairs: &[(usize, usize)],
         reverse: bool,
     ) -> Result<Vec<PairTops>, SiftGpuError> {
-        if reverse && bank.quantized {
+        if reverse && bank.quantized && self.packed_dot {
             // u8 dot products are exact integers, so the swapped entry gives
             // the reverse top-2 bit for bit; two forward passes beat the fused
             // reverse epilogue once the integer GEMM is this cheap.
@@ -424,20 +508,20 @@ impl GpuMatcher {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // vec4s per descriptor row: of f32, or of u32 words of four bytes.
-        let dim4 = if bank.quantized {
-            bank.dim / 16
-        } else {
-            bank.dim / 4
-        };
+        // The packed-dot u8 kernel is forward only (`top2` sends
+        // cross-checks as swapped forward entries) and has no
+        // reverse-partial binding.
+        let packed = bank.quantized && self.packed_dot;
+        // vec4s per descriptor row: of u32 words of four bytes for the
+        // packed-dot kernel, else of f32 (the u8-f32 kernel reads a row's
+        // bytes from a quarter as many vec4<u32>).
+        let dim4 = if packed { bank.dim / 16 } else { bank.dim / 4 };
         let pw: [u32; 4] = [dim4 as u32, pairs.len() as u32, 0, 0];
-        // The u8 kernel is forward only (`top2` sends cross-checks as
-        // swapped forward entries) and has no reverse-partial binding.
-        debug_assert!(!(bank.quantized && reverse));
-        let top2 = if bank.quantized {
-            &self.pipeline_u8
-        } else {
-            &self.pipeline
+        debug_assert!(!(packed && reverse));
+        let top2 = match (bank.quantized, packed) {
+            (true, true) => &self.pipeline_u8,
+            (true, false) => &self.pipeline_u8_f32,
+            _ => &self.pipeline,
         };
         queue.write_buffer(&params, 0, bytemuck::cast_slice(&pw));
         let bind = |pipeline: &wgpu::ComputePipeline, bindings: &[(u32, &wgpu::Buffer)]| {
@@ -462,7 +546,7 @@ impl GpuMatcher {
             (4, &out),
             (5, &rev_part),
         ];
-        let bg = bind(top2, if bank.quantized { &all[..5] } else { &all[..] });
+        let bg = bind(top2, if packed { &all[..5] } else { &all[..] });
         let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("match"),
         });

@@ -124,9 +124,8 @@ SfM:
                            ~7 GB at 3840 px). Default: all cores; with --stream-images, as
                            many as fit in half the machine's memory (at least 1)
   --sift-opt key=value     extra SIFT settings (repeatable)
-  --match-f32              match f32 descriptors on the GPU (default on Metal, where it is
-                           13x faster than u8)
-  --match-u8               match COLMAP's u8 descriptors on the GPU (default elsewhere)
+  --match-f32              match f32 descriptors on the GPU (4x the memory of u8)
+  --match-u8               match COLMAP's u8 descriptors on the GPU (the default)
   --no-complete-model      leave the largest model as the mapper built it
 360-degree panoramas:
   --equirect               cut each panorama into six cube faces (one rig)
