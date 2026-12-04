@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! cargo run --release -p visloc-gsplat-train --features euroc --example insv_lens_masks -- \
-//!     OUT_DIR FRAMES_DIR [--frames 60] [--still 30] [--min-radius 0.55] [--all-round] [--grow 6]
+//!     OUT_DIR FRAMES_DIR [--frames 60] [--still 40] [--min-radius 0.55] [--all-round] [--grow 6]
 //! ```
 //!
 //! Takes `--frames` dual-fisheye frames (the two square lens images side by
@@ -34,7 +34,7 @@ const WORK: u32 = 720;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let (mut out, mut dir) = (None, None);
-    let (mut count, mut still, mut min_radius, mut grow) = (60usize, 30.0f64, 0.55f64, 6i32);
+    let (mut count, mut still, mut min_radius, mut grow) = (60usize, 40.0f64, 0.55f64, 6i32);
     let mut all_round = false;
     while let Some(a) = args.next() {
         let mut next = || args.next().ok_or(format!("{a} needs a value"));
@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--all-round" => all_round = true,
             "-h" | "--help" => {
                 println!(
-                    "usage: insv_lens_masks OUT_DIR FRAMES_DIR [--frames 60] [--still 30] \
+                    "usage: insv_lens_masks OUT_DIR FRAMES_DIR [--frames 60] [--still 40] \
                      [--min-radius 0.55] [--all-round] [--grow 6]"
                 );
                 return Ok(());
