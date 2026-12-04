@@ -9,7 +9,7 @@
 //!     [--retrieval 30] [--max-keypoints 8192] [--sift-opt key=value ...] [--match-f32 | --match-u8] [--mask-black 12] \
 //!     [--max-angle 100] [--stream-images] [--sift-threads N] [--masks <folder>] [--camera-mask MASK.png] [--flip-mask]
 //!     [--cpu] [--cpu-sift] [--no-complete-model] [--gpu-ba] [--equirect [--equirect-independent-faces | --equirect-native]]
-//!     [--frame-step 10] [--insv-calibrate] [--insv-lenses lenses.txt | --insv-lens-dir DIR] [--window-cross-lens] [--imu FILE [--imu-frame-times CSV] [--imu-max-gap S] [--imu-frame-period S]]
+//!     [--frame-step 10] [--insv-calibrate] [--insv-lenses lenses.txt | --insv-lens-dir DIR] [--insv-lens-masks FRONT.png BACK.png] [--window-cross-lens] [--imu FILE [--imu-frame-times CSV] [--imu-max-gap S] [--imu-frame-period S]]
 //! ```
 //!
 //! `--masks` keeps SIFT keypoints off the masked-out pixels of per-image PNG
@@ -143,6 +143,11 @@ SfM:
   --insv-lens-dir DIR      with --insv: a lens library, one lenses.txt per camera and video
                            resolution (<serial>_<side>px.txt). Without --insv-lenses the
                            video's camera's is used; --insv-calibrate adds a missing one
+  --insv-lens-masks FRONT BACK
+                           with --insv: one mask per lens image (its square half of the
+                           frame, any resolution, 0 = masked out; --flip-mask swaps) for
+                           what sits still in every frame, such as a helmet: no keypoints
+                           there, and left out of training
   --window-cross-lens      with --insv: the window also pairs faces across the two lenses
                            (off: same lens only, half the pairs)
 metric scale (video frames named by frame number):
@@ -252,6 +257,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--insv" => sfm.insv = Some(PathBuf::from(next()?)),
             "--insv-calibrate" => insv_calibrate = true,
             "--insv-lens-dir" => insv_lens_dir = Some(PathBuf::from(next()?)),
+            "--insv-lens-masks" => {
+                let front = PathBuf::from(next()?);
+                sfm.insv_lens_masks = Some([front, PathBuf::from(next()?)]);
+            }
             "--insv-lenses" => {
                 let path = PathBuf::from(next()?);
                 let text = std::fs::read_to_string(&path)
