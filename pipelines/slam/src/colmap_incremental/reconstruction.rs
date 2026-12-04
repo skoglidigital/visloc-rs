@@ -466,6 +466,45 @@ impl Reconstruction {
         self.images.values().find(|image| image.name == name)
     }
 
+    /// Port of `Reconstruction::ComputeMeanReprojectionError` after
+    /// `UpdatePoint3DErrors`: each point's error is the mean pixel
+    /// reprojection error over its track (recomputed here from the current
+    /// poses and cameras, since `Point3D::error` is only refreshed by the
+    /// observation filters and goes stale after the last bundle adjustment),
+    /// and the result is the mean over points. `None` without points.
+    pub fn compute_mean_reprojection_error(&self) -> Option<f64> {
+        use super::observation_manager::calculate_squared_reprojection_error;
+        let (mut sum, mut n) = (0.0, 0usize);
+        for point3d in self.points3d.values() {
+            let (mut point_sum, mut point_n) = (0.0, 0usize);
+            for element in &point3d.track {
+                let image = self.image(element.image_id);
+                let frame = self.frame(image.frame_id);
+                let cam_from_world = frame
+                    .sensor_from_world(self.rig(frame.rig_id()), SensorT::camera(image.camera_id));
+                let Some(point2d) = image.points2d.get(element.point2d_idx) else {
+                    continue;
+                };
+                let error = calculate_squared_reprojection_error(
+                    point2d.xy,
+                    point3d.xyz,
+                    &cam_from_world,
+                    self.camera(image.camera_id),
+                )
+                .sqrt();
+                if error.is_finite() {
+                    point_sum += error;
+                    point_n += 1;
+                }
+            }
+            if point_n > 0 {
+                sum += point_sum / point_n as f64;
+                n += 1;
+            }
+        }
+        (n > 0).then(|| sum / n as f64)
+    }
+
     /// COLMAP text-model export (`Reconstruction::WriteText` ->
     /// `cameras.txt`/`images.txt`/`points3D.txt`), reusing the existing
     /// writer `visloc_io::colmap::write_colmap_reconstruction_for_3dgs_with_cameras`
@@ -648,6 +687,33 @@ mod tests {
     fn delete_missing_point3d_panics() {
         let (mut recon, _, _) = trivial_reconstruction();
         recon.delete_point3d(999);
+    }
+
+    #[test]
+    fn mean_reprojection_error_is_mean_over_points_of_track_means() {
+        let (mut recon, image_a, image_b) = trivial_reconstruction();
+        assert_eq!(recon.compute_mean_reprojection_error(), None);
+        let rig = recon.rig(0).clone();
+        recon
+            .frame_mut(0)
+            .set_cam_from_world(&rig, 1, SE3::identity());
+        recon.register_frame(0);
+        // (0, 0, 1) projects to the principal point (320, 240): image a's
+        // keypoint 0 at (1, 2) is off by |(319, 238)|, image b's at (5, 6)
+        // by |(315, 234)|; keypoint 1 of a at (3, 4) by |(317, 236)|.
+        let e = |x: f64, y: f64| ((320.0 - x).powi(2) + (240.0 - y).powi(2)).sqrt();
+        let element = |image_id, point2d_idx| TrackElement {
+            image_id,
+            point2d_idx,
+        };
+        recon.add_point3d(
+            Point3::new(0.0, 0.0, 1.0),
+            vec![element(image_a, 0), element(image_b, 0)],
+        );
+        recon.add_point3d(Point3::new(0.0, 0.0, 2.0), vec![element(image_a, 1)]);
+        let expected = ((e(1.0, 2.0) + e(5.0, 6.0)) / 2.0 + e(3.0, 4.0)) / 2.0;
+        let got = recon.compute_mean_reprojection_error().unwrap();
+        assert!((got - expected).abs() < 1e-9, "{got} vs {expected}");
     }
 
     #[test]
