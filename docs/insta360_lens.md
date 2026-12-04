@@ -160,6 +160,40 @@ them from the video itself ([below](#calibrating-both-lenses)), and
 ([below](#stitching)). The black edge of check 1 shows where the camera
 masks the image, which need not be the optics.
 
+**At 5.7K the circle does not fit.** An X5's 5.7K video has 2880 px lens
+images, and in them the 200° image circle overflows the square: the image
+stays bright past the square's inscribed circle (radius 1440 px) to about
+1490 px in the corners' direction. So `pixel = (calibration - (cx, cy)) /
+s + 1439.5` with `s = 2 radius / 2880` makes each ray land about 2 % too
+close to the centre, and the faces cut from that model see the world
+about 2 % too wide. On one X5 (firmware v1.14.21), calibrating the lenses
+from the video ([below](#calibrating-both-lenses)) gave:
+
+| Walk (5.7K, 2 fps) | Focal lengths | Reprojection (median) | Back lens behind the front one |
+| --- | --- | ---: | ---: |
+| A, 6 min indoors | x1.0214, x1.0226 | 0.649 → 0.449 px | 10.3 → 4.5 cm |
+| C, 30 s indoors | x1.0229, x1.0248 | | |
+
+COLMAP's `OPENCV_FISHEYE` fitted to the same frames maps rays 2.3–2.9 %
+further out than the factory model does at this scale. The error looks
+small, but SfM does not absorb it evenly. Along walk A, the length of
+5-second stretches of track against COLMAP's ran 9–16 % short at the start
+and end and about 1 % short in the middle. Against 150 mm printed markers
+measured with a laser, before and after cutting the faces from the
+calibrated lenses (`--insv-lenses`):
+
+| | Factory model | Calibrated lenses | COLMAP (same frames) |
+| --- | ---: | ---: | ---: |
+| A: scale over the markers (min/max from the median) | −10/+5 % | −5.1/+1.4 % | −0.8/+2.2 % |
+| A: marker 0 to marker 14, marker-scaled (COLMAP's: 53.83 m) | 49.02 m | 53.44 m | 53.83 m |
+| A: largest drift at a marker | 34 cm | 7.2 cm | |
+| A: IMU scale against the markers | +2.8 % | −0.2 % | |
+| B (stairs, 70 s): IMU scale against the markers | +8.0 % | −1.0 % | |
+| Track against COLMAP's after a similarity fit (RMS), A / B | 0.165 / 0.112 m | 0.038 / 0.020 m | |
+
+The 8K video of the same camera was not calibrated here; the checks above
+it ([the model](#the-model)) were on other X5s' 8K videos.
+
 ## The lenses on the camera
 
 The three angles per lens describe how the lens sits on the camera. Only
@@ -203,6 +237,31 @@ gsplat_photos --insv VID.insv --out run --insv-calibrate
 calibrated from it and written to `run/lenses.txt`, and the second run
 cuts the faces from the calibrated lenses. `--insv-lenses lenses.txt` and
 `insv_stitch --lenses lenses.txt` reuse a calibration.
+
+**Once per camera.** A camera's lenses do not change between walks, but
+the calibration holds only for the camera it was made on and for one
+video resolution (at 5.7K the factory model is off where at 8K it is not;
+[above](#the-model)). `lenses.txt` records both: `camera` (the serial
+number in the `.insv`'s metadata) and `video_lens_size` (2880 at 5.7K,
+3840 at 8K). A lens library keeps one per camera and resolution:
+
+```text
+gsplat_photos --insv WALK1.insv --out run1 --insv-calibrate --insv-lens-dir lenses
+gsplat_photos --insv WALK2.insv --out run2 --insv-lens-dir lenses
+```
+
+- The first run calibrates and saves `lenses/<serial>_<side>px.txt`. It
+  never replaces a file already there: a new calibration stays in
+  `run/lenses.txt`, to copy over by hand.
+- Later runs with that camera at that resolution cut the faces from it,
+  with no second reconstruction.
+- A run whose camera and resolution have none uses the factory model and
+  says so.
+- `--insv-lenses` names a file instead, and warns when it was made on
+  another camera or resolution.
+
+Calibrate on a walk that sees widely: a long one through rooms and
+corridors (walk A above) rather than a short one or a stairwell.
 
 - **The fit** (`photos::calibrate_insv_lenses`,
   `dual_fisheye::calibrate_lenses`). Every observation in the first model

@@ -9,7 +9,7 @@
 //!     [--retrieval 30] [--max-keypoints 8192] [--sift-opt key=value ...] [--match-f32] [--mask-black 12] \
 //!     [--max-angle 100] [--stream-images] [--sift-threads N] [--masks <folder>] [--camera-mask MASK.png] [--flip-mask]
 //!     [--cpu] [--cpu-sift] [--no-complete-model] [--gpu-ba] [--equirect [--equirect-independent-faces | --equirect-native]]
-//!     [--frame-step 10] [--insv-calibrate | --insv-lenses lenses.txt] [--window-cross-lens] [--imu FILE [--imu-frame-times CSV] [--imu-max-gap S] [--imu-frame-period S]]
+//!     [--frame-step 10] [--insv-calibrate] [--insv-lenses lenses.txt | --insv-lens-dir DIR] [--window-cross-lens] [--imu FILE [--imu-frame-times CSV] [--imu-max-gap S] [--imu-frame-period S]]
 //! ```
 //!
 //! `--masks` keeps SIFT keypoints off the masked-out pixels of per-image PNG
@@ -42,7 +42,9 @@
 //! `--insv-calibrate` reconstructs twice: first into `<out>/calibration`,
 //! from which both lenses' optical centres and focal lengths are
 //! calibrated (`<out>/lenses.txt`), then with the faces cut from the
-//! calibrated lenses; `--insv-lenses` takes such a `lenses.txt` instead
+//! calibrated lenses; `--insv-lenses` takes such a `lenses.txt` instead.
+//! `--insv-lens-dir` keeps one per camera and video resolution: a run
+//! takes its camera's from there, and `--insv-calibrate` adds it there
 //! (docs/insta360_lens.md).
 //!
 //! SfM from `visloc_gsplat_train::photos` (EXIF focal, SIFT, GPU matching,
@@ -62,7 +64,8 @@ use visloc_gsplat_train::init::seed_scene;
 use visloc_gsplat_train::mesh::{extract_from_splat, MeshOptions};
 use visloc_gsplat_train::metrics::psnr_masked;
 use visloc_gsplat_train::photos::{
-    build_photo_dataset, calibrate_insv_lenses, parse_camera_row, BackLens, PhotoSfmConfig,
+    build_photo_dataset, calibrate_insv_lenses, insv_camera, insv_lens_library_file,
+    insv_lenses_from_library, insv_lenses_mismatch, parse_camera_row, BackLens, PhotoSfmConfig,
 };
 use visloc_gsplat_train::trainer::{TrainConfig, Trainer};
 
@@ -136,6 +139,9 @@ SfM:
                            both lenses' optical centres and focal lengths from it
                            (<out>/lenses.txt), then reconstruct with the calibrated lenses
   --insv-lenses FILE       with --insv: cut the faces from the lenses in this lenses.txt
+  --insv-lens-dir DIR      with --insv: a lens library, one lenses.txt per camera and video
+                           resolution (<serial>_<side>px.txt). Without --insv-lenses the
+                           video's camera's is used; --insv-calibrate adds a missing one
   --window-cross-lens      with --insv: the window also pairs faces across the two lenses
                            (off: same lens only, half the pairs)
 metric scale (video frames named by frame number):
@@ -167,6 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut appearance = false;
     let mut frame_step = 10u32;
     let mut insv_calibrate = false;
+    let mut insv_lens_dir: Option<PathBuf> = None;
     let (mut back_images, mut back_camera, mut back_mask) = (None, None, None);
     while let Some(a) = args.next() {
         let mut next = || args.next().ok_or(format!("{a} needs a value"));
@@ -242,6 +249,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--imu" => sfm.imu = Some(PathBuf::from(next()?)),
             "--insv" => sfm.insv = Some(PathBuf::from(next()?)),
             "--insv-calibrate" => insv_calibrate = true,
+            "--insv-lens-dir" => insv_lens_dir = Some(PathBuf::from(next()?)),
             "--insv-lenses" => {
                 let path = PathBuf::from(next()?);
                 let text = std::fs::read_to_string(&path)
@@ -301,6 +309,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         (None, None) => return Err("--images <folder> is required (--help for usage)".into()),
     };
+    if let Some(video) = &sfm.insv {
+        if let Some(cal) = &sfm.insv_lenses {
+            for wrong in insv_lenses_mismatch(cal, video) {
+                println!("insv: WARNING: --insv-lenses {wrong}");
+            }
+        } else if let Some(dir) = &insv_lens_dir {
+            match insv_lenses_from_library(dir, video)? {
+                (file, Some(cal)) => {
+                    println!(
+                        "insv: lenses from {} (focal lengths x{:.4} / x{:.4})",
+                        file.display(),
+                        cal.focal_scales[0],
+                        cal.focal_scales[1]
+                    );
+                    sfm.insv_lenses = Some(cal);
+                }
+                (file, None) if !insv_calibrate => println!(
+                    "insv: WARNING: no {} for this camera and resolution: the faces are cut \
+                     from the factory lens model, which can be off by a few per cent in scale \
+                     (an X5 at 5.7K: 2 %; docs/insta360_lens.md). --insv-calibrate \
+                     --insv-lens-dir {} makes it",
+                    file.display(),
+                    dir.display()
+                ),
+                (_, None) => {}
+            }
+        } else if !insv_calibrate {
+            println!(
+                "insv: the factory lens model (no --insv-lenses or --insv-lens-dir; \
+                 docs/insta360_lens.md)"
+            );
+        }
+    }
     let t0 = Instant::now();
     if insv_calibrate {
         if sfm.insv.is_none() {
@@ -315,6 +356,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         build_photo_dataset(&images, &first, &sfm, &mut |m: &str| println!("{m}"))?;
         let cal = calibrate_insv_lenses(&first, &sfm, &mut |m: &str| println!("{m}"))?;
         std::fs::write(out.join("lenses.txt"), cal.to_text())?;
+        if let (Some(dir), Some(video)) = (&insv_lens_dir, &sfm.insv) {
+            let (serial, side) = insv_camera(video)?;
+            let file = insv_lens_library_file(dir, &serial, side);
+            if file.exists() {
+                println!(
+                    "insv: {} kept; the new calibration is in {} (copy it over to use it \
+                     from now on)",
+                    file.display(),
+                    out.join("lenses.txt").display()
+                );
+            } else {
+                std::fs::create_dir_all(dir)?;
+                std::fs::write(&file, cal.to_text())?;
+                println!(
+                    "insv: calibration saved to the lens library: {}",
+                    file.display()
+                );
+            }
+        }
         sfm.insv_lenses = Some(cal);
         println!(
             "insv: reconstructing with the calibrated lenses ({:.1} s so far)",
