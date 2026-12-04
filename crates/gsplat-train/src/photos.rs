@@ -127,10 +127,12 @@ pub struct PhotoSfmConfig {
     /// e.g. `affine=1` / `domain_size_pooling=1` for wide-baseline captures.
     pub sift_overrides: Vec<String>,
     /// Match on the GPU with descriptors quantised to u8 like COLMAP (exact
-    /// integer dot products): about 1.6x faster than f32 and a quarter of
-    /// the descriptor memory. Off: f32 descriptors. The CPU fallback always
-    /// matches f32.
-    pub match_u8: bool,
+    /// integer dot products, a quarter of the descriptor memory), or with
+    /// f32 descriptors. `None`: u8 where the GPU is faster at it
+    /// ([`visloc_sift_gpu::GpuMatcher::prefers_u8`]: about 1.6x on an
+    /// NVIDIA L4), f32 on Metal (13x faster there). The two keep 99 % of
+    /// the same matches. The CPU fallback always matches f32.
+    pub match_u8: Option<bool>,
     /// Treat near-black regions (every channel at most this value, larger
     /// than a few pixels) as masked out, e.g. the people and cars some
     /// datasets black out: the training images get alpha 0 there (grown by
@@ -319,7 +321,7 @@ impl Default for PhotoSfmConfig {
             retrieval_k: 0,
             window_cross_lens: false,
             sift_overrides: Vec::new(),
-            match_u8: true,
+            match_u8: None,
             mask_black: None,
             max_angle: None,
             stream_images: false,
@@ -3000,12 +3002,30 @@ pub fn build_photo_dataset(
     // at most half the limit and match each block pair from a bank holding
     // just those two blocks.
     #[cfg(feature = "gpu")]
+    let match_u8 = gpu_sift.as_ref().is_some_and(|g| {
+        let ctx = g.context();
+        let u8 = cfg
+            .match_u8
+            .unwrap_or_else(|| visloc_sift_gpu::GpuMatcher::prefers_u8(ctx));
+        log(&format!(
+            "gpu matching: {} descriptors on {:?} ({})",
+            if u8 { "u8" } else { "f32" },
+            ctx.adapter_info.backend,
+            if cfg.match_u8.is_some() {
+                "as asked"
+            } else {
+                "the faster there"
+            }
+        ));
+        u8
+    });
+    #[cfg(feature = "gpu")]
     let blocks: Vec<Vec<usize>> = {
         let limit = gpu_sift
             .as_ref()
             .map(|g| g.context().limits.max_storage_buffer_binding_size)
             .unwrap_or(u64::MAX);
-        let per_value = if cfg.match_u8 { 1 } else { 4 };
+        let per_value = if match_u8 { 1 } else { 4 };
         let bytes =
             |i: usize| -> u64 { (features[i].keypoints.len() * SIFT_DIM) as u64 * per_value };
         let total: u64 = (0..n).map(bytes).sum();
@@ -3113,7 +3133,7 @@ pub fn build_photo_dataset(
             let owned: Vec<std::borrow::Cow<'_, [Vec<f32>]>> =
                 imgs.par_iter().map(|&i| descriptors(i)).collect();
             let sets: Vec<&[Vec<f32>]> = owned.iter().map(|d| d.as_ref()).collect();
-            let bank = if cfg.match_u8 {
+            let bank = if match_u8 {
                 visloc_sift_gpu::FeatureBank::upload_u8(ctx, &sets)
             } else {
                 visloc_sift_gpu::FeatureBank::upload(ctx, &sets)

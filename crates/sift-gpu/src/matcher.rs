@@ -5,7 +5,9 @@
 //! dispatch: the GPU computes per-row top-2 scores, the host applies the
 //! ratio test and the cross-check. A bank uploaded with
 //! [`FeatureBank::upload_u8`] matches COLMAP-style u8 descriptors with exact
-//! integer dot products instead (about 1.6x faster on an NVIDIA L4).
+//! integer dot products instead (about 1.6x faster on an NVIDIA L4, but
+//! 13x slower on Metal, which has no packed integer dot product; see
+//! [`GpuMatcher::prefers_u8`]).
 
 use visloc_gsplat_render::GpuContext;
 use visloc_vision::matching::DescriptorMatch;
@@ -139,6 +141,15 @@ struct PairTops {
 }
 
 impl GpuMatcher {
+    /// Whether a u8 bank ([`FeatureBank::upload_u8`]) matches faster than an
+    /// f32 one on `ctx`'s GPU. It does where the GPU has packed integer dot
+    /// products (`dot4U8Packed`: about 1.6x on an NVIDIA L4). Metal has
+    /// none, so naga emulates them, and there u8 was 13x slower than f32
+    /// (50 vs 3.9 ms a pair at 4,400 SIFT on an Apple M2 Max).
+    pub fn prefers_u8(ctx: &GpuContext) -> bool {
+        ctx.adapter_info.backend != wgpu::Backend::Metal
+    }
+
     pub fn new(ctx: &GpuContext) -> Self {
         let module = |label: &str, src: &str| {
             ctx.device
