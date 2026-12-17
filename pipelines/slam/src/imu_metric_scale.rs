@@ -135,6 +135,8 @@ pub struct RunScale {
     pub scale: f64,
     /// |g|, m/s².
     pub gravity: f64,
+    /// g in the model's frame (m/s², pointing down).
+    pub gravity_vector: Vector3<f64>,
     /// The camera-centre term `c` (metres times seconds, camera frame).
     pub centre_term: Option<Vector3<f64>>,
     /// Whether |g| passed the gravity check.
@@ -151,6 +153,9 @@ pub struct ImuScaleEstimate {
     pub runs: Vec<RunScale>,
     /// Median |g| of the kept runs.
     pub gravity_median: f64,
+    /// Up in the model's frame (unit, against gravity): minus the mean
+    /// direction of the kept runs' g. Holds however the camera is mounted.
+    pub up: Vector3<f64>,
     /// Frame timing `t = period · number + offset` (with
     /// [`FrameTiming::PerFrame`], the line through the first and last
     /// frames' times, for reference).
@@ -362,19 +367,21 @@ pub fn estimate_imu_scale(
                 .iter()
                 .map(|&k| preintegrate(imu, &gyro, &world_from_imu[k], times[k], times[k + 1]))
                 .collect();
-            let (scale, gravity, centre_term) = solve_run(
+            let (scale, gravity_vector, centre_term) = solve_run(
                 run,
                 &pre,
                 &frames,
                 centre_error.as_deref(),
                 cfg.outlier_factor,
             );
+            let gravity = gravity_vector.norm();
             RunScale {
                 start: times[run[0]],
                 end: times[*run.last().unwrap()],
                 intervals: run.len() - 1,
                 scale,
                 gravity,
+                gravity_vector,
                 centre_term,
                 kept: (cfg.gravity_range.0..=cfg.gravity_range.1).contains(&gravity),
             }
@@ -388,11 +395,17 @@ pub fn estimate_imu_scale(
     let scale_std =
         (kept.iter().map(|r| (r.scale - scale).powi(2)).sum::<f64>() / kept.len() as f64).sqrt();
     let gravity_median = median(&kept.iter().map(|r| r.gravity).collect::<Vec<_>>());
+    let up = -kept
+        .iter()
+        .map(|r| r.gravity_vector / r.gravity)
+        .sum::<Vector3<f64>>()
+        .normalize();
     Ok(ImuScaleEstimate {
         scale,
         scale_std,
         runs: fits,
         gravity_median,
+        up,
         period,
         offset,
         time_shift_ms: line.map_or(0.0, |(_, line_offset)| (offset - line_offset) * 1e3),
@@ -823,14 +836,14 @@ fn preintegrate(
     out
 }
 
-/// One run's least squares: returns `(s, |g|, c)`.
+/// One run's least squares: returns `(s, g, c)`, g in the model's frame.
 fn solve_run(
     run: &[usize],
     pre: &[Preintegrated],
     frames: &[ScaleFrame],
     centre_error: Option<&[Matrix3<f64>]>,
     outlier_factor: f64,
-) -> (f64, f64, Option<Vector3<f64>>) {
+) -> (f64, Vector3<f64>, Option<Vector3<f64>>) {
     let ne = if centre_error.is_some() { 3 } else { 0 };
     let vo = 7 + ne;
     let cols = vo + 3 * run.len();
@@ -866,7 +879,7 @@ fn solve_run(
     let keep: Vec<usize> = (0..rows).filter(|&r| e[r / 6] <= cut).collect();
     let x = least_squares(&a.select_rows(&keep), &y.select_rows(&keep));
     let s = x[0];
-    let g = Vector3::new(x[1], x[2], x[3]).norm();
+    let g = Vector3::new(x[1], x[2], x[3]);
     let c = (ne > 0).then(|| Vector3::new(x[7], x[8], x[9]) / s);
     (s, g, c)
 }
@@ -1021,6 +1034,11 @@ mod tests {
         assert_eq!(est.runs_kept(), 2);
         assert!((est.scale / 1.05 - 1.0).abs() < 3e-3, "scale {}", est.scale);
         assert!((est.gravity_median - 9.80665).abs() < 0.15);
+        assert!(
+            (est.up - Vector3::new(0.0, -1.0, 0.0)).norm() < 1e-2,
+            "up {}",
+            est.up
+        );
         let c = est.runs[0].centre_term.unwrap();
         assert!(c.norm() < 1e-3, "c {c}");
     }
