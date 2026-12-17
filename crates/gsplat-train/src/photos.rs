@@ -908,7 +908,7 @@ fn imu_metric_scale(
     ));
     let mut text = format!(
         "# Metric scale from {} (docs/insta360_imu_scale.md), applied to the model\n\
-         scale {:.6}\nscale_sd {:.6}\nruns {} {}\ngravity {:.4}\nframe_period {:.9}\n\
+         scale {:.6}\nscale_sd {:.6}\nruns {} {}\ngravity {:.4}\nup {:.6} {:.6} {:.6}\nframe_period {:.9}\n\
          frame_offset {:.6}\nrotation_residual_deg {:.4}\ngyro_bias_dps {:.4} {:.4} {:.4}\n\
          drift_ms {:.2} {:.2}\nspeed_jumps {}\nframe_timing {timing_tag}\ntime_shift_ms {:.3}\n\
          # frame times {timing_text}; rotation pairs {pairs}\n# run: start_s end_s intervals scale gravity kept\n",
@@ -918,6 +918,9 @@ fn imu_metric_scale(
         e.runs_kept(),
         e.runs.len(),
         e.gravity_median,
+        e.up.x,
+        e.up.y,
+        e.up.z,
         e.period,
         e.offset,
         e.rotation_residual_deg,
