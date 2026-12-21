@@ -6,6 +6,14 @@ All notable changes to `visloc-rs` will be documented here.
 
 ### Added
 
+- The `insv_rounds` example places one dual-fisheye round in an earlier one
+  from the images alone. `insv_rounds map` keeps a `gsplat_photos --insv`
+  run's landmarks with one descriptor each, so its images can go;
+  `insv_rounds match` localizes each frame of one map in another, all ten
+  lens faces as one rig, and writes the rigid transform between the rounds.
+  It is accepted only with a 10 s stretch where at least 80% of the frames
+  agree ([notes](docs/insv_rounds.md)).
+
 - With `--insv`, the matching window pairs faces of the same lens only, half
   the candidate pairs; `--window-cross-lens` (`window_cross_lens`) restores
   the pairs across the lenses. On a 750-frame X5 walk (window 5) those were

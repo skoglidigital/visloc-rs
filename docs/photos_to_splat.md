@@ -275,6 +275,8 @@ left, as ffmpeg's `hstack` of the video's two streams produces.
   dataset's, on the third a little further
   ([insta360_lens.md](insta360_lens.md#calibrating-both-lenses)).
   `--insv-lenses lenses.txt` reuses a calibration.
+- **Several rounds.** `insv_rounds` finds where one run lies in an earlier
+  run of the same building ([insv_rounds.md](insv_rounds.md)).
 - **Cameras.** The calibration is decoded for the X5; videos from other
   cameras stop with an error.
 - **Panoramas instead.** The `insv_stitch` example stitches the two
