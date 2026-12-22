@@ -104,3 +104,8 @@ doctest = false
 
 [lints.rust]
 unsafe_code = "deny"
+
+[[example]]
+name = "insv_rounds"
+path = "examples/insv_rounds.rs"
+required-features = ["gpu", "euroc"]
